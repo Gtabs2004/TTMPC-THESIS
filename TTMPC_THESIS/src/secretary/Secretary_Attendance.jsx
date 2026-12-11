@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useState } from "react";
+﻿import React, { useCallback, useEffect, useState } from "react";
 import StaffSidebar from "../components/StaffSidebar";
 import { useRealtimeRefetch } from "../hooks/useRealtimeRefetch";
 import { RT } from "../lib/realtimeSync";
@@ -11,6 +11,7 @@ import TableStateRow from "../components/TableStateRow";
 import Pagination from "../components/Pagination";
 import ConfirmDialog from "../components/ConfirmDialog";
 import { supabase } from "../supabaseClient";
+import { authHeaders } from "../utils/authHeaders";
 import { resolveAccountFromSessionUser } from "../utils/sessionIdentity";
 import { 
   LayoutDashboard, 
@@ -65,6 +66,9 @@ const Secretary_Attendance = () => {
   const [savingReschedule, setSavingReschedule] = useState(false);
   const [lockConfirm, setLockConfirm] = useState(null); // { member } when confirming lock-in
   const [isRescheduleConfirmOpen, setIsRescheduleConfirmOpen] = useState(false);
+  const [sharedPmesSchedule, setSharedPmesSchedule] = useState(null);
+  const [sharedPmesScheduleLoading, setSharedPmesScheduleLoading] = useState(true);
+  const [sharedPmesScheduleError, setSharedPmesScheduleError] = useState("");
   const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
 
 
@@ -136,34 +140,6 @@ const Secretary_Attendance = () => {
     return baseDate.toISOString();
   };
 
-  const getThirdSaturday = (year, monthIndex) => {
-    const firstDay = new Date(year, monthIndex, 1);
-    const dayOfWeek = firstDay.getDay();
-    const firstSaturdayDate = dayOfWeek === 6 ? 1 : 1 + ((6 - dayOfWeek + 7) % 7);
-    return new Date(year, monthIndex, firstSaturdayDate + 14);
-  };
-
-  const getRuleSchedule = (referenceDateInput) => {
-    const referenceDate = new Date(referenceDateInput);
-    const fallbackDate = Number.isNaN(referenceDate.getTime()) ? new Date() : referenceDate;
-    const year = fallbackDate.getFullYear();
-    const marchSchedule = getThirdSaturday(year, 2);
-    const septemberSchedule = getThirdSaturday(year, 8);
-    if (fallbackDate <= marchSchedule) return marchSchedule;
-    if (fallbackDate <= septemberSchedule) return septemberSchedule;
-    return getThirdSaturday(year + 1, 2);
-  };
-
-  const getNextRuleSchedule = (currentScheduleDate) => {
-    const date = new Date(currentScheduleDate);
-    if (Number.isNaN(date.getTime())) return getRuleSchedule(new Date().toISOString());
-    const year = date.getFullYear();
-    const month = date.getMonth();
-    if (month === 2) return getThirdSaturday(year, 8);
-    if (month === 8) return getThirdSaturday(year + 1, 2);
-    return getRuleSchedule(date.toISOString());
-  };
-
   const resolvePortalRole = async () => {
     const { data: authData } = await supabase.auth.getUser();
     const user = authData?.user;
@@ -175,6 +151,63 @@ const Secretary_Attendance = () => {
     return "";
   };
 
+  const formatPmesScheduleDate = (value) => {
+    const [year, month, day] = String(value || "").slice(0, 10).split("-").map(Number);
+    if (!year || !month || !day) return "";
+    return new Date(year, month - 1, day).toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+  };
+
+  const formatPmesScheduleTime = (value) => {
+    const [hours, minutes] = String(value || "").split(":").map(Number);
+    if (!Number.isInteger(hours) || !Number.isInteger(minutes)) return "";
+    if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return "";
+    return new Date(2000, 0, 1, hours, minutes).toLocaleTimeString("en-US", {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  };
+
+  const getSharedPmesScheduleLabel = () => {
+    if (sharedPmesScheduleLoading) return "Loading shared schedule…";
+    if (sharedPmesScheduleError) return "Shared schedule unavailable";
+    if (!sharedPmesSchedule) return "No shared PMES schedule set";
+    return [
+      formatPmesScheduleDate(sharedPmesSchedule.schedule_date),
+      formatPmesScheduleTime(sharedPmesSchedule.start_time),
+      sharedPmesSchedule.venue,
+    ].filter(Boolean).join(" · ");
+  };
+
+  const fetchSharedPmesSchedule = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) setSharedPmesScheduleLoading(true);
+    setSharedPmesScheduleError("");
+    try {
+      const headers = await authHeaders();
+      const response = await fetch(`${apiBaseUrl}/api/bod/pmes-schedule`, {
+        headers: { ...headers, Accept: "application/json" },
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(result?.detail || "Unable to load the shared PMES schedule.");
+      }
+      setSharedPmesSchedule(result?.schedule ?? null);
+      return result?.schedule ?? null;
+    } catch (error) {
+      setSharedPmesSchedule(null);
+      setSharedPmesScheduleError(error.message || "Unable to load the shared PMES schedule.");
+      if (!silent) {
+        addNotification(error.message || "Unable to load the shared PMES schedule.", "error");
+      }
+      return null;
+    } finally {
+      setSharedPmesScheduleLoading(false);
+    }
+  }, [apiBaseUrl, addNotification]);
+
   const fetchAttendanceRows = async ({ silent = false } = {}) => {
     if (!silent) setLoading(true);
     const [{ data, error }, logsResponse, rescheduleLogsResponse] = await Promise.all([
@@ -184,7 +217,7 @@ const Secretary_Attendance = () => {
         .order("created_at", { ascending: false }),
       supabase
         .from("attendance_logs")
-        .select("application_id, attendance_status, remarks, meeting_date, recorded_at, training_stage, is_locked")
+        .select("application_id, status, attendance_status, remarks, meeting_date, recorded_at, training_stage, is_locked")
         .eq("training_stage", "Training")
         .order("recorded_at", { ascending: false }),
       supabase
@@ -237,25 +270,33 @@ const Secretary_Attendance = () => {
         .join(" ") || "Unnamed Applicant";
 
       const attendanceLog = attendanceLogMap.get(row.application_id);
-      const firstTrainingSchedule = getRuleSchedule(row.created_at || new Date().toISOString());
-      const scheduleDate = attendanceLog?.meeting_date
-        ? new Date(attendanceLog.meeting_date)
-        : firstTrainingSchedule;
       const scheduleTime = attendanceLog?.recorded_at ? formatDisplayTime(attendanceLog.recorded_at) : "";
+      const attendanceStatus =
+        attendanceLog?.status || attendanceLog?.attendance_status || row.attendance_status || "Pending";
+      const hasPresentAttendance = [
+        attendanceLog?.status,
+        attendanceLog?.attendance_status,
+        row.attendance_status,
+      ].some((value) => String(value || "").trim().toLowerCase() === "present");
+      const recordedMeetingDate = attendanceLog?.meeting_date
+        ? `${formatDisplayDate(`${attendanceLog.meeting_date}T00:00:00`)}${scheduleTime ? ` · ${scheduleTime}` : ""}`
+        : "Attendance recorded";
 
       const baseRow = {
         id: row.application_id,
         applicationId: row.application_id,
         name: fullName,
         email: row.email || "-",
-        schedule: attendanceLog
-          ? `${formatDisplayDate(scheduleDate.toISOString())}${scheduleTime ? ` · ${scheduleTime}` : ""}`
-          : formatDisplayDate(scheduleDate.toISOString()),
+        schedule: hasPresentAttendance
+          ? recordedMeetingDate
+          : status === "Training"
+            ? "Shared schedule"
+            : "Not scheduled",
         originalMeetingDate: attendanceLog?.meeting_date || "",
         originalRecordedAt: attendanceLog?.recorded_at || "",
         meetingDate: attendanceLog?.meeting_date || "",
         recordedAt: attendanceLog?.recorded_at || "",
-        status: attendanceLog?.attendance_status || row.attendance_status || "Pending",
+        status: attendanceStatus,
         remarks: attendanceLog?.remarks || row.remarks || "",
         isLocked: !!attendanceLog?.is_locked,
       };
@@ -315,7 +356,10 @@ const Secretary_Attendance = () => {
     setTableData(grouped);
     if (!silent) setLoading(false);
   };
-  useRealtimeRefetch([...RT.ATTENDANCE, "member"], () => fetchAttendanceRows({ silent: true }));
+  useRealtimeRefetch([...RT.ATTENDANCE, "member"], () => {
+    fetchAttendanceRows({ silent: true });
+    fetchSharedPmesSchedule({ silent: true });
+  });
 
   const persistAttendanceToApplication = async (member) => {
     const payload = {
@@ -401,10 +445,11 @@ const Secretary_Attendance = () => {
     const init = async () => {
       const role = await resolvePortalRole();
       setPortalRole(role);
+      await fetchSharedPmesSchedule();
       await fetchAttendanceRows();
     };
     init();
-  }, []);
+  }, [fetchSharedPmesSchedule]);
 
   // naku ervine
   
@@ -444,7 +489,12 @@ const Secretary_Attendance = () => {
 
   // --- MODAL HANDLERS ---
   const openModal = (member) => {
-    setSelectedMember(member);
+    setSelectedMember({
+      ...member,
+      schedule: activeTab === "Training" && member.status !== "Present"
+        ? getSharedPmesScheduleLabel()
+        : member.schedule,
+    });
     setEditedRemark(member.remarks);
     setEditedMeetingDate(member.meetingDate || formatDateInputValue(member.recordedAt));
     setEditedMeetingTime(formatTimeInputValue(member.recordedAt));
@@ -786,7 +836,9 @@ const Secretary_Attendance = () => {
                             {row.schedule}
                           </button>
                         ) : (
-                          row.schedule
+                          activeTab === "Training" && row.status !== "Present"
+                            ? getSharedPmesScheduleLabel()
+                            : row.schedule
                         )}
                       </td>
                       <td className="p-5">

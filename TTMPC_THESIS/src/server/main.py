@@ -24,7 +24,7 @@ from threading import Lock
 from uuid import UUID, uuid4
 from html import escape as _html_escape
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Annotated, Any, Literal, Union
 from zoneinfo import ZoneInfo
@@ -584,6 +584,35 @@ class MembershipBatchConfirmationRequest(BaseModel):
     max_items: int = 50
     force: bool = False
     send_email: bool = True
+
+
+class PmesScheduleUpdateRequest(BaseModel):
+    schedule_date: date
+    start_time: datetime_time
+    venue: str = Field(..., min_length=1, max_length=250)
+    details: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("venue")
+    @classmethod
+    def validate_venue(cls, value: str) -> str:
+        clean_value = value.strip()
+        if not clean_value:
+            raise ValueError("Venue is required.")
+        return clean_value
+
+    @field_validator("details")
+    @classmethod
+    def normalize_details(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        clean_value = value.strip()
+        return clean_value or None
+
+    @model_validator(mode="after")
+    def validate_schedule_date(self):
+        if self.schedule_date < _cooperative_today():
+            raise ValueError("PMES schedule date cannot be in the past.")
+        return self
 
 
 class LoanComputeBaseRequest(BaseModel):
@@ -9836,6 +9865,363 @@ def _compute_payment_charts() -> tuple[list[dict], dict[str, list[dict]]]:
     return yearly_collections, behavior_by_year
 
 
+_PMES_SCHEDULE_COLUMNS = "singleton,schedule_date,start_time,venue,details,updated_at,updated_by"
+_PMES_TRAINING_APPLICATION_STATUSES = (
+    "Training",
+    "training",
+    "1st Training",
+    "1st_training",
+    "training 1",
+)
+_PMES_QUERY_PAGE_SIZE = 1000
+_PMES_ATTENDANCE_ID_BATCH_SIZE = 100
+
+
+def _pmes_schedule_fingerprint(schedule: dict[str, Any]) -> tuple[str, str, str, str]:
+    return (
+        str(schedule.get("schedule_date") or "")[:10],
+        str(schedule.get("start_time") or "")[:5],
+        str(schedule.get("venue") or "").strip(),
+        str(schedule.get("details") or "").strip(),
+    )
+
+
+def _read_pmes_schedule_record() -> dict[str, Any] | None:
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Supabase client is not initialized.")
+
+    try:
+        response = (
+            supabase.table("pmes_schedule")
+            .select(_PMES_SCHEDULE_COLUMNS)
+            .eq("singleton", True)
+            .limit(1)
+            .execute()
+        )
+    except Exception as exc:
+        logger.exception("Unable to read PMES schedule.")
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to read PMES schedule storage. Confirm the schedule migration is applied.",
+        ) from exc
+
+    rows = response.data or []
+    return rows[0] if rows else None
+
+
+def _get_incomplete_pmes_applicants(
+    db: Client,
+) -> tuple[list[dict[str, Any]], int, int]:
+    try:
+        applicants: dict[str, dict[str, Any]] = {}
+        offset = 0
+        while True:
+            response = (
+                db.table("member_applications")
+                .select("application_id,first_name,middle_name,surname,email,application_status")
+                .in_("application_status", list(_PMES_TRAINING_APPLICATION_STATUSES))
+                .range(offset, offset + _PMES_QUERY_PAGE_SIZE - 1)
+                .execute()
+            )
+            page = response.data or []
+            for applicant in page:
+                application_id = str(applicant.get("application_id") or "").strip()
+                if not application_id:
+                    raise ValueError("A Training application is missing its application ID.")
+                applicants[application_id] = applicant
+            if len(page) < _PMES_QUERY_PAGE_SIZE:
+                break
+            offset += len(page)
+
+        application_ids = list(applicants)
+        present_application_ids: set[str] = set()
+        for batch_start in range(0, len(application_ids), _PMES_ATTENDANCE_ID_BATCH_SIZE):
+            batch_ids = application_ids[
+                batch_start : batch_start + _PMES_ATTENDANCE_ID_BATCH_SIZE
+            ]
+            offset = 0
+            while True:
+                response = (
+                    db.table("attendance_logs")
+                    .select("application_id,status,attendance_status")
+                    .in_("application_id", batch_ids)
+                    .range(offset, offset + _PMES_QUERY_PAGE_SIZE - 1)
+                    .execute()
+                )
+                page = response.data or []
+                for attendance in page:
+                    status_values = {
+                        str(attendance.get("status") or "").strip().casefold(),
+                        str(attendance.get("attendance_status") or "").strip().casefold(),
+                    }
+                    if "present" in status_values:
+                        application_id = str(attendance.get("application_id") or "").strip()
+                        if application_id in applicants:
+                            present_application_ids.add(application_id)
+                if len(page) < _PMES_QUERY_PAGE_SIZE:
+                    break
+                offset += len(page)
+    except Exception as exc:
+        logger.exception("Unable to identify incomplete PMES applicants.")
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to check PMES applicants and attendance. The schedule was not changed; try again.",
+        ) from exc
+
+    incomplete = [
+        applicant
+        for application_id, applicant in applicants.items()
+        if application_id not in present_application_ids
+    ]
+    return incomplete, len(present_application_ids), len(applicants)
+
+
+def _pmes_email_failure(
+    applicant: dict[str, Any],
+    reason: str,
+) -> dict[str, str]:
+    member_name = " ".join(
+        str(applicant.get(field) or "").strip()
+        for field in ("first_name", "middle_name", "surname")
+        if str(applicant.get(field) or "").strip()
+    )
+    return {
+        "application_id": str(applicant.get("application_id") or ""),
+        "member_name": member_name or "Applicant",
+        "reason": reason,
+    }
+
+
+def _send_pmes_schedule_change_email(
+    *,
+    applicant: dict[str, Any],
+    schedule: dict[str, Any],
+    api_key: str,
+    from_email: str,
+) -> None:
+    email = str(applicant.get("email") or "").strip()
+    member_name = " ".join(
+        str(applicant.get(field) or "").strip()
+        for field in ("first_name", "middle_name", "surname")
+        if str(applicant.get(field) or "").strip()
+    ) or "Applicant"
+    schedule_date = date.fromisoformat(str(schedule.get("schedule_date") or ""))
+    schedule_time = datetime_time.fromisoformat(str(schedule.get("start_time") or ""))
+    venue = str(schedule.get("venue") or "").strip()
+    if not email or not venue:
+        raise ValueError("PMES invitation recipient or venue is missing.")
+
+    display_date = f"{schedule_date.strftime('%A, %B')} {schedule_date.day}, {schedule_date.year}"
+    display_time = schedule_time.strftime("%I:%M %p").lstrip("0")
+    safe_name = _html_escape(member_name)
+    safe_date = _html_escape(display_date)
+    safe_time = _html_escape(display_time)
+    safe_venue = _html_escape(venue)
+    safe_details = _html_escape(str(schedule.get("details") or "").strip())
+    details_html = (
+        f'<p style="margin:8px 0 0;color:#78350F;font-size:13px;line-height:1.55;white-space:pre-wrap;">{safe_details}</p>'
+        if safe_details
+        else ""
+    )
+    subject = "Updated PMES Schedule"
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>{subject}</title></head>
+<body style="margin:0;padding:24px 12px;background:#F8FAFC;font-family:Arial,Helvetica,sans-serif;color:#111827;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #E2E8F0;border-radius:12px;">
+    <tr><td style="padding:28px 32px;">
+      <p style="margin:0 0 12px;font-size:16px;">Dear <strong>{safe_name}</strong>,</p>
+      <p style="margin:0 0 18px;font-size:14px;line-height:1.65;color:#334155;">The schedule for your Pre-Membership Education Seminar (PMES) has changed. Please use the updated details below instead of the date and time in your previous invitation.</p>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#FFF7ED;border-radius:6px;">
+        <tr><td style="padding:16px 18px;">
+          <p style="margin:0 0 8px;font-size:11px;font-weight:700;color:#B45309;text-transform:uppercase;letter-spacing:0.08em;">Updated PMES Schedule</p>
+          <p style="margin:0;font-size:13px;color:#78350F;line-height:1.55;"><strong>Date:</strong> {safe_date}</p>
+          <p style="margin:4px 0 0;font-size:13px;color:#78350F;line-height:1.55;"><strong>Time:</strong> {safe_time}</p>
+          <p style="margin:4px 0 0;font-size:13px;color:#78350F;line-height:1.55;"><strong>Venue:</strong> {safe_venue}</p>
+          {details_html}
+        </td></tr>
+      </table>
+      <p style="margin:18px 0 0;font-size:13px;line-height:1.6;color:#475569;">Please contact the cooperative if you have questions about this change.</p>
+    </td></tr>
+  </table>
+</body>
+</html>"""
+    resend_payload = {
+        "from": from_email,
+        "to": [email],
+        "subject": subject,
+        "html": html,
+    }
+    request = urlrequest.Request(
+        "https://api.resend.com/emails",
+        data=json.dumps(resend_payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "TTMPC-BOD-Portal/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urlrequest.urlopen(request, timeout=12) as response:
+            response.read()
+    except TimeoutError as exc:
+        raise RuntimeError("Email service timed out.") from exc
+    except HTTPError as exc:
+        raise RuntimeError(f"Email provider rejected the message (HTTP {exc.code}).") from exc
+    except URLError as exc:
+        raise RuntimeError(f"Email service is unreachable: {exc.reason}") from exc
+
+
+def _notify_incomplete_pmes_applicants(
+    *,
+    schedule: dict[str, Any],
+    applicants: list[dict[str, Any]],
+    skipped_present: int,
+    training_applicant_count: int,
+) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "status": "no_eligible_applicants",
+        "training_applicants": training_applicant_count,
+        "skipped_present": skipped_present,
+        "eligible": len(applicants),
+        "sent": 0,
+        "failed": 0,
+        "failures": [],
+    }
+    if not applicants:
+        return report
+
+    load_dotenv(ROOT_ENV_PATH, override=True)
+    api_key = os.environ.get("RESEND_API_KEY") or os.environ.get("VITE_RESEND_API_KEY")
+    from_email = os.environ.get("RESEND_FROM_EMAIL", resend_from_email)
+    failures: list[dict[str, str]] = []
+    sent = 0
+
+    for applicant in applicants:
+        email = str(applicant.get("email") or "").strip()
+        if not email:
+            failures.append(_pmes_email_failure(applicant, "No email address is recorded."))
+            continue
+        if not api_key:
+            failures.append(_pmes_email_failure(applicant, "Email service is not configured."))
+            continue
+        try:
+            _send_pmes_schedule_change_email(
+                applicant=applicant,
+                schedule=schedule,
+                api_key=api_key,
+                from_email=from_email,
+            )
+            sent += 1
+        except (RuntimeError, ValueError, TimeoutError, HTTPError, URLError) as exc:
+            logger.warning(
+                "PMES schedule-change email failed for application %s: %s",
+                applicant.get("application_id"),
+                exc,
+            )
+            failures.append(_pmes_email_failure(applicant, str(exc)))
+
+    report.update(
+        {
+            "status": "sent" if not failures else ("partial" if sent else "failed"),
+            "sent": sent,
+            "failed": len(failures),
+            "failures": failures,
+        }
+    )
+    return report
+
+
+def _require_bod_pmes_schedule(current_user: dict) -> Client:
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Supabase client is not initialized.")
+
+    role = _resolve_staff_role(current_user["id"], current_user.get("email") or "")
+    if role != "bod":
+        raise HTTPException(status_code=403, detail="Only the BOD may manage the PMES schedule.")
+    return supabase
+
+
+def _require_pmes_schedule_reader(current_user: dict) -> Client:
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Supabase client is not initialized.")
+
+    role = _resolve_staff_role(current_user["id"], current_user.get("email") or "")
+    if role not in {"bod", "secretary"}:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the BOD or Secretary may view the PMES schedule.",
+        )
+    return supabase
+
+
+@app.get("/api/bod/pmes-schedule")
+def get_bod_pmes_schedule(current_user: dict = _Depends(_get_current_user)):
+    """Return the shared PMES schedule to BOD or Secretary staff."""
+    _require_pmes_schedule_reader(current_user)
+    return {"schedule": _read_pmes_schedule_record()}
+
+
+@app.put("/api/bod/pmes-schedule")
+def save_bod_pmes_schedule(
+    payload: PmesScheduleUpdateRequest,
+    current_user: dict = _Depends(_get_current_user),
+):
+    """Create or replace the shared schedule and notify incomplete trainees."""
+    db = _require_bod_pmes_schedule(current_user)
+    schedule_payload = payload.model_dump(mode="json")
+    schedule_payload.update(
+        {
+            "singleton": True,
+            "updated_by": current_user["id"],
+        }
+    )
+
+    current_schedule = _read_pmes_schedule_record()
+    if current_schedule and _pmes_schedule_fingerprint(current_schedule) == _pmes_schedule_fingerprint(schedule_payload):
+        return {
+            "schedule": current_schedule,
+            "notifications": {
+                "status": "unchanged",
+                "training_applicants": 0,
+                "skipped_present": 0,
+                "eligible": 0,
+                "sent": 0,
+                "failed": 0,
+                "failures": [],
+            },
+        }
+
+    incomplete_applicants, skipped_present, training_applicant_count = (
+        _get_incomplete_pmes_applicants(db)
+    )
+
+    try:
+        db.table("pmes_schedule").upsert(
+            schedule_payload,
+            on_conflict="singleton",
+        ).execute()
+    except Exception as exc:
+        logger.exception("Unable to save PMES schedule.")
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to save PMES schedule. Confirm the schedule migration is applied.",
+        ) from exc
+
+    saved_schedule = _read_pmes_schedule_record()
+    if not saved_schedule:
+        raise HTTPException(status_code=503, detail="PMES schedule save returned no stored record.")
+    notification_report = _notify_incomplete_pmes_applicants(
+        schedule=saved_schedule,
+        applicants=incomplete_applicants,
+        skipped_present=skipped_present,
+        training_applicant_count=training_applicant_count,
+    )
+    return {"schedule": saved_schedule, "notifications": notification_report}
+
+
 @app.get("/api/bod/financial-summary")
 def get_bod_financial_summary(current_user: dict = _Depends(_get_current_user)):
     """Return the BOD dashboard's current balances and current-year ledger totals."""
@@ -16365,6 +16751,67 @@ async def send_status_email(payload: StatusEmailRequest):
     is_training = status_lower in {"training", "1st training", "first training"}
 
     if is_training:
+        schedule_record = _read_pmes_schedule_record()
+        if not schedule_record:
+            raise HTTPException(
+                status_code=409,
+                detail="No PMES schedule is configured. Set the schedule before sending a training invitation.",
+            )
+
+        try:
+            scheduled_date = date.fromisoformat(str(schedule_record.get("schedule_date") or ""))
+            scheduled_time = datetime_time.fromisoformat(str(schedule_record.get("start_time") or ""))
+            venue = str(schedule_record.get("venue") or "").strip()
+            if not venue:
+                raise ValueError("PMES schedule venue is blank.")
+        except (TypeError, ValueError) as exc:
+            logger.exception("Stored PMES schedule has invalid values.")
+            raise HTTPException(
+                status_code=503,
+                detail="Stored PMES schedule has invalid date, time, or venue values.",
+            ) from exc
+
+        safe_schedule_date = _html_escape(
+            f"{scheduled_date.strftime('%A, %B')} {scheduled_date.day}, {scheduled_date.year}"
+        )
+        safe_schedule_time = _html_escape(scheduled_time.strftime("%I:%M %p").lstrip("0"))
+        safe_schedule_venue = _html_escape(venue)
+        safe_schedule_details = _html_escape(str(schedule_record.get("details") or "").strip())
+        schedule_details_html = (
+            f'<p style="margin:8px 0 0 0;font-size:13px;color:#78350F;line-height:1.55;white-space:pre-wrap;">{safe_schedule_details}</p>'
+            if safe_schedule_details
+            else ""
+        )
+        training_schedule_html = f"""
+          <tr>
+            <td style="padding:0 32px 24px 32px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+                     style="background:#FFF7ED;border-left:4px solid #B45309;border-radius:6px;">
+                <tr>
+                  <td style="padding:14px 18px;">
+                    <p style="margin:0 0 8px 0;font-size:11px;font-weight:700;color:#B45309;text-transform:uppercase;letter-spacing:0.08em;">PMES Schedule</p>
+                    <p style="margin:0;font-size:13px;color:#78350F;line-height:1.55;"><strong>Date:</strong> {safe_schedule_date}</p>
+                    <p style="margin:4px 0 0 0;font-size:13px;color:#78350F;line-height:1.55;"><strong>Time:</strong> {safe_schedule_time}</p>
+                    <p style="margin:4px 0 0 0;font-size:13px;color:#78350F;line-height:1.55;"><strong>Venue:</strong> {safe_schedule_venue}</p>
+                    {schedule_details_html}
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        """
+        board_notes_html = (
+            f"""
+          <tr>
+            <td style="padding:0 32px 24px 32px;">
+              <p style="margin:0 0 4px 0;font-size:11px;font-weight:700;color:#475569;text-transform:uppercase;letter-spacing:0.08em;">Additional notes from the Board</p>
+              <p style="margin:0;font-size:13px;color:#334155;line-height:1.55;white-space:pre-wrap;">{safe_remarks}</p>
+            </td>
+          </tr>
+            """
+            if safe_remarks
+            else ""
+        )
         safe_app_id = _html_escape(str(payload.application_id or "—").strip())
         safe_member_name = member_name
 
@@ -16418,21 +16865,8 @@ async def send_status_email(payload: StatusEmailRequest):
             </td>
           </tr>
 
-          {"" if not payload.remarks else f'''
-          <tr>
-            <td style="padding:0 32px 24px 32px;">
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
-                     style="background:#FFF7ED;border-left:4px solid #B45309;border-radius:6px;">
-                <tr>
-                  <td style="padding:14px 18px;">
-                    <p style="margin:0 0 4px 0;font-size:11px;font-weight:700;color:#B45309;text-transform:uppercase;letter-spacing:0.08em;">Schedule &amp; Details</p>
-                    <p style="margin:0;font-size:13px;color:#78350F;line-height:1.55;white-space:pre-wrap;">{safe_remarks}</p>
-                  </td>
-                </tr>
-              </table>
-            </td>
-          </tr>
-          '''}
+          {training_schedule_html}
+          {board_notes_html}
 
           <tr>
             <td style="padding:0 32px 8px 32px;">

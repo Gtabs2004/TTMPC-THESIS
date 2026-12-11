@@ -13,6 +13,7 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { supabase } from '../../supabaseClient';
 import { formatTinNumber } from '../../LOANFORMS/tinFormat';
+import { authHeaders } from '../../utils/authHeaders';
 
 const MemberApprovalDetails = () => {
   const { id } = useParams();
@@ -377,6 +378,26 @@ const MemberApprovalDetails = () => {
     }
   };
 
+  const ensurePmesScheduleConfigured = async () => {
+    const bearerHeaders = await authHeaders();
+    let response;
+    try {
+      response = await fetch(`${apiBaseUrl}/api/bod/pmes-schedule`, {
+        headers: { ...bearerHeaders, Accept: 'application/json' },
+      });
+    } catch {
+      throw new Error('Unable to verify the PMES schedule. Please try again.');
+    }
+
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(result?.detail || 'Unable to verify the PMES schedule.');
+    }
+    if (!result?.schedule?.schedule_date || !result?.schedule?.start_time || !result?.schedule?.venue) {
+      throw new Error('Set the shared PMES schedule from the Pending tab before proceeding to Training.');
+    }
+  };
+
   const applyStatusUpdate = async (nextStatus) => {
     if (!memberRow) return;
 
@@ -432,6 +453,18 @@ const MemberApprovalDetails = () => {
       }
 
       return;
+    }
+
+    if (nextStatus === 'Training') {
+      setSaving(true);
+      setActionError('');
+      try {
+        await ensurePmesScheduleConfigured();
+      } catch (error) {
+        setActionError(error.message || 'Unable to verify the PMES schedule.');
+        setSaving(false);
+        return;
+      }
     }
 
     setSaving(true);

@@ -30,13 +30,60 @@ import {
   AlertTriangle,
   History,
   ArrowRight,
-  CheckCircle2
+  CheckCircle2,
+  Clock3,
+  MapPin,
+  Pencil,
+  Save,
+  X
 } from 'lucide-react';
 import { supabase } from "../../supabaseClient";
+import { authHeaders } from "../../utils/authHeaders";
 import { resolveAccountFromSessionUser } from "../../utils/sessionIdentity";
 import logo from "../../assets/img/ttmpc logo.png";
 import NotificationBell from "../../components/NotificationBell";
 
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
+
+const localDateInputValue = () => {
+  const today = new Date();
+  const month = String(today.getMonth() + 1).padStart(2, "0");
+  const day = String(today.getDate()).padStart(2, "0");
+  return `${today.getFullYear()}-${month}-${day}`;
+};
+
+const formatPmesDate = (value) => {
+  const [year, month, day] = String(value || "").split("-").map(Number);
+  if (!year || !month || !day) return "Not set";
+  return new Date(year, month - 1, day).toLocaleDateString("en-PH", {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  });
+};
+
+const formatPmesTime = (value) => {
+  const [hoursValue, minutesValue] = String(value || "").split(":");
+  const hours = Number(hoursValue);
+  const minutes = Number(minutesValue);
+  if (!Number.isInteger(hours) || !Number.isInteger(minutes)) return "Not set";
+  const displayHour = hours % 12 || 12;
+  return `${displayHour}:${String(minutes).padStart(2, "0")} ${hours < 12 ? "AM" : "PM"}`;
+};
+
+const normalizePmesScheduleValues = (schedule) => ({
+  schedule_date: String(schedule?.schedule_date || "").slice(0, 10),
+  start_time: String(schedule?.start_time || "").slice(0, 5),
+  venue: String(schedule?.venue || "").trim(),
+  details: String(schedule?.details || "").trim(),
+});
+
+const pmesScheduleValuesMatch = (left, right) => {
+  const leftValues = normalizePmesScheduleValues(left);
+  const rightValues = normalizePmesScheduleValues(right);
+  return Object.keys(leftValues).every((key) => leftValues[key] === rightValues[key]);
+};
 
 const Member_Approvals = () => {
   const navigate = useNavigate();
@@ -45,6 +92,23 @@ const Member_Approvals = () => {
   const [applications, setApplications] = useState([]);
   const [loading, setLoading] = useState(false);
   const [selectedEvaluationRow, setSelectedEvaluationRow] = useState(null);
+  const [isPmesScheduleOpen, setIsPmesScheduleOpen] = useState(false);
+  const [isPmesScheduleLoading, setIsPmesScheduleLoading] = useState(false);
+  const [isPmesScheduleSaving, setIsPmesScheduleSaving] = useState(false);
+  const [isPmesScheduleEditing, setIsPmesScheduleEditing] = useState(false);
+  const [pmesSchedule, setPmesSchedule] = useState(null);
+  const [pmesScheduleError, setPmesScheduleError] = useState("");
+  const [pmesScheduleEditError, setPmesScheduleEditError] = useState("");
+  const [pmesNotificationReport, setPmesNotificationReport] = useState(null);
+  const [sharedPmesSchedule, setSharedPmesSchedule] = useState(null);
+  const [sharedPmesScheduleLoading, setSharedPmesScheduleLoading] = useState(true);
+  const [sharedPmesScheduleError, setSharedPmesScheduleError] = useState("");
+  const [pmesScheduleForm, setPmesScheduleForm] = useState({
+    schedule_date: "",
+    start_time: "",
+    venue: "",
+    details: "",
+  });
   const [portalRole, setPortalRole] = useState("");
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
@@ -60,6 +124,7 @@ const Member_Approvals = () => {
     "Official Member": 0,
   });
   const [rescheduledAppIds, setRescheduledAppIds] = useState([]);
+  const [rescheduledScheduleById, setRescheduledScheduleById] = useState({});
   const [stats, setStats] = useState({
     newThisMonth: null,
     avgPendingDays: null,
@@ -67,6 +132,155 @@ const Member_Approvals = () => {
     approvedThisMonth: null,
   });
   const LIMIT = 10;
+
+  const requestPmesSchedule = async (method = "GET", body) => {
+    const bearerHeaders = await authHeaders();
+    const headers = {
+      ...bearerHeaders,
+      Accept: "application/json",
+    };
+    if (body) headers["Content-Type"] = "application/json";
+
+    let response;
+    try {
+      response = await fetch(`${API_BASE_URL}/api/bod/pmes-schedule`, {
+        method,
+        headers,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    } catch (error) {
+      throw new Error(error.message || "Unable to connect to the PMES schedule service.");
+    }
+
+    let result;
+    try {
+      result = await response.json();
+    } catch {
+      throw new Error("The PMES schedule service returned an unreadable response.");
+    }
+
+    if (!response.ok) {
+      const detail = Array.isArray(result?.detail)
+        ? result.detail.map((item) => item.msg).filter(Boolean).join(" ")
+        : result?.detail;
+      throw new Error(detail || "Unable to access the PMES schedule.");
+    }
+
+    return result;
+  };
+
+  const setPmesScheduleValues = (schedule) => {
+    setPmesSchedule(schedule);
+    setPmesScheduleForm({
+      schedule_date: String(schedule?.schedule_date || "").slice(0, 10),
+      start_time: String(schedule?.start_time || "").slice(0, 5),
+      venue: schedule?.venue || "",
+      details: schedule?.details || "",
+    });
+  };
+
+  const updatePmesScheduleFormField = (field, value) => {
+    setPmesScheduleEditError("");
+    setPmesScheduleForm((current) => ({ ...current, [field]: value }));
+  };
+
+  const openPmesSchedule = async () => {
+    setIsPmesScheduleOpen(true);
+    setIsPmesScheduleLoading(true);
+    setIsPmesScheduleEditing(false);
+    setPmesScheduleError("");
+    setPmesScheduleEditError("");
+    setPmesNotificationReport(null);
+    setPmesScheduleValues(null);
+
+    try {
+      const result = await requestPmesSchedule();
+      const schedule = result?.schedule ?? null;
+      setPmesScheduleValues(schedule);
+      setSharedPmesSchedule(schedule);
+      setSharedPmesScheduleError("");
+      setIsPmesScheduleEditing(!schedule);
+    } catch (error) {
+      setPmesScheduleError(error.message || "Unable to load the PMES schedule.");
+      setSharedPmesScheduleError(error.message || "Unable to load the PMES schedule.");
+    } finally {
+      setIsPmesScheduleLoading(false);
+    }
+  };
+
+  const closePmesSchedule = () => {
+    if (isPmesScheduleSaving) return;
+    setIsPmesScheduleOpen(false);
+    setPmesScheduleError("");
+    setPmesScheduleEditError("");
+  };
+
+  const cancelPmesScheduleEdit = () => {
+    if (!pmesSchedule) {
+      closePmesSchedule();
+      return;
+    }
+    setPmesScheduleValues(pmesSchedule);
+    setIsPmesScheduleEditing(false);
+    setPmesScheduleError("");
+    setPmesScheduleEditError("");
+  };
+
+  const savePmesSchedule = async (event) => {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    const submittedSchedule = {
+      schedule_date: String(formData.get("schedule_date") || ""),
+      start_time: String(formData.get("start_time") || ""),
+      venue: String(formData.get("venue") || ""),
+      details: String(formData.get("details") || ""),
+    };
+    setPmesScheduleEditError("");
+    if (pmesSchedule && pmesScheduleValuesMatch(submittedSchedule, pmesSchedule)) {
+      setPmesScheduleEditError("No changes to save. Update a field, then try again.");
+      return;
+    }
+
+    setIsPmesScheduleSaving(true);
+    setPmesScheduleError("");
+    setPmesNotificationReport(null);
+
+    try {
+      const result = await requestPmesSchedule("PUT", submittedSchedule);
+      const schedule = result?.schedule;
+      if (!schedule) {
+        throw new Error("The saved schedule was not returned. Please reload and try again.");
+      }
+      if (!pmesScheduleValuesMatch(submittedSchedule, schedule)) {
+        throw new Error("The schedule was not saved as entered. Please try again and confirm the saved details.");
+      }
+      setPmesScheduleValues(schedule);
+      setSharedPmesSchedule(schedule);
+      setSharedPmesScheduleError("");
+      setPmesScheduleEditError("");
+      setIsPmesScheduleEditing(false);
+      const report = result?.notifications ?? null;
+      setPmesNotificationReport(report);
+      const failedCount = Number(report?.failed || 0);
+      const sentCount = Number(report?.sent || 0);
+      if (failedCount > 0) {
+        addNotification(
+          `Schedule saved, but ${failedCount} PMES notice(s) failed to send.`,
+          "error"
+        );
+      } else if (report?.status === "unchanged") {
+        addNotification("PMES schedule is unchanged; no notices were sent.", "success");
+      } else if (Number(report?.eligible || 0) === 0) {
+        addNotification("PMES schedule saved; no incomplete Training applicants needed a notice.", "success");
+      } else {
+        addNotification(`PMES schedule saved and sent to ${sentCount} applicant(s).`, "success");
+      }
+    } catch (error) {
+      setPmesScheduleError(error.message || "Unable to save the PMES schedule.");
+    } finally {
+      setIsPmesScheduleSaving(false);
+    }
+  };
 
   // LOGIC FIX: Added 'Training' to match your SQL Insert exactly
   const getStatusOrClause = (statusTab, roleOverride) => {
@@ -118,8 +332,9 @@ const Member_Approvals = () => {
     const [rescheduledRes, absentRes] = await Promise.all([
       supabase
         .from("attendance_logs")
-        .select("application_id")
-        .eq("training_stage", "Rescheduled Training"),
+        .select("application_id, meeting_date, recorded_at")
+        .eq("training_stage", "Rescheduled Training")
+        .order("recorded_at", { ascending: false }),
       supabase
         .from("attendance_logs")
         .select("application_id")
@@ -136,7 +351,16 @@ const Member_Approvals = () => {
       ...(rescheduledRes.data || []),
       ...(absentRes.data || []),
     ].map((r) => r.application_id).filter(Boolean);
-    return [...new Set(ids)];
+    const scheduleById = {};
+    for (const log of rescheduledRes.data || []) {
+      if (log.application_id && !scheduleById[log.application_id]) {
+        scheduleById[log.application_id] = log;
+      }
+    }
+    return {
+      ids: [...new Set(ids)],
+      scheduleById,
+    };
   };
 
   const fetchData = async (pageNumber = 1, roleOverride = portalRole, { silent = false } = {}) => {
@@ -153,9 +377,11 @@ const Member_Approvals = () => {
     // out of Training immediately.
     let currentRescheduledIds = rescheduledAppIds;
     if (isTrainingSplitTab) {
-      currentRescheduledIds = await fetchRescheduledAppIds();
+      const rescheduleData = await fetchRescheduledAppIds();
+      currentRescheduledIds = rescheduleData.ids;
       if (requestId !== fetchRequestIdRef.current) return;
       setRescheduledAppIds(currentRescheduledIds);
+      setRescheduledScheduleById(rescheduleData.scheduleById);
     }
 
     let query = supabase
@@ -208,9 +434,11 @@ const Member_Approvals = () => {
     const requestId = fetchRequestIdRef.current;
     const tabsForCounts = ["Pending", "Training", "Approved", "For Revision", "Official Member"];
 
-    const rescheduledIds = await fetchRescheduledAppIds();
+    const rescheduleData = await fetchRescheduledAppIds();
+    const rescheduledIds = rescheduleData.ids;
     if (requestId !== fetchRequestIdRef.current) return;
     setRescheduledAppIds(rescheduledIds);
+    setRescheduledScheduleById(rescheduleData.scheduleById);
 
     const countResults = await Promise.all(
       tabsForCounts.map(async (tab) => {
@@ -352,6 +580,43 @@ const Member_Approvals = () => {
   }, [authReady, portalRole]);
 
   useEffect(() => {
+    if (!authReady || portalRole !== "bod" || !["Training", "Reschedule"].includes(activeTab)) {
+      setSharedPmesScheduleLoading(false);
+      return;
+    }
+
+    let active = true;
+    setSharedPmesScheduleLoading(true);
+    setSharedPmesScheduleError("");
+
+    const loadSharedSchedule = async () => {
+      try {
+        const headers = await authHeaders();
+        const response = await fetch(`${API_BASE_URL}/api/bod/pmes-schedule`, {
+          headers: { ...headers, Accept: "application/json" },
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(result?.detail || "Unable to load the shared PMES schedule.");
+        }
+        if (active) setSharedPmesSchedule(result?.schedule ?? null);
+      } catch (error) {
+        if (active) {
+          setSharedPmesSchedule(null);
+          setSharedPmesScheduleError(error.message || "Unable to load the shared PMES schedule.");
+        }
+      } finally {
+        if (active) setSharedPmesScheduleLoading(false);
+      }
+    };
+
+    loadSharedSchedule();
+    return () => {
+      active = false;
+    };
+  }, [authReady, portalRole, activeTab]);
+
+  useEffect(() => {
     setPage(1);
   }, [activeTab]);
 
@@ -374,26 +639,6 @@ const Member_Approvals = () => {
     return "Pending";
   };
 
-  // Business Logic: 3rd Saturday of March and Sept
-  const getThirdSaturday = (year, monthIndex) => {
-    const firstDay = new Date(year, monthIndex, 1);
-    const dayOfWeek = firstDay.getDay();
-    const firstSaturdayDate = dayOfWeek === 6 ? 1 : 1 + ((6 - dayOfWeek + 7) % 7);
-    return new Date(year, monthIndex, firstSaturdayDate + 14);
-  };
-
-  const getRuleSchedule = (referenceDateInput) => {
-    const referenceDate = new Date(referenceDateInput);
-    const fallbackDate = isNaN(referenceDate.getTime()) ? new Date() : referenceDate;
-    const year = fallbackDate.getFullYear();
-    const marchSchedule = getThirdSaturday(year, 2);
-    const septemberSchedule = getThirdSaturday(year, 8);
-
-    if (fallbackDate <= marchSchedule) return marchSchedule;
-    if (fallbackDate <= septemberSchedule) return septemberSchedule;
-    return getThirdSaturday(year + 1, 2);
-  };
-
   const formattedRows = useMemo(() => {
     const rows = applications.map((app) => {
       const fullName = [app.first_name, app.middle_name, app.surname]
@@ -401,9 +646,29 @@ const Member_Approvals = () => {
         .filter(Boolean)
         .join(" ");
 
-      const trainingSchedule = getRuleSchedule(app.created_at);
       const normalizedStatusValue = normalizeStatus(app.application_status);
       const cleanAttendance = (app.attendance_status || "Pending").replace(/^[•\s]+/, "").trim();
+      const savedReschedule = rescheduledScheduleById[app.application_id];
+      let trainingDate = "Not scheduled";
+      if (normalizedStatusValue === "Training" && activeTab === "Reschedule") {
+        trainingDate = savedReschedule?.meeting_date
+          ? formatPmesDate(savedReschedule.meeting_date)
+          : "Not yet rescheduled";
+      } else if (normalizedStatusValue === "Training" && cleanAttendance.toLowerCase() === "present") {
+        trainingDate = "Attendance recorded";
+      } else if (normalizedStatusValue === "Training" && sharedPmesScheduleLoading) {
+        trainingDate = "Loading shared schedule…";
+      } else if (normalizedStatusValue === "Training" && sharedPmesScheduleError) {
+        trainingDate = "Schedule unavailable";
+      } else if (normalizedStatusValue === "Training" && sharedPmesSchedule) {
+        trainingDate = [
+          formatPmesDate(sharedPmesSchedule.schedule_date),
+          formatPmesTime(sharedPmesSchedule.start_time),
+          sharedPmesSchedule.venue,
+        ].filter(Boolean).join(" · ");
+      } else if (normalizedStatusValue === "Training") {
+        trainingDate = "No shared PMES schedule set";
+      }
 
       return {
         id: app.application_id,
@@ -412,7 +677,7 @@ const Member_Approvals = () => {
         annualIncome: app.annual_income ? `₱${Number(app.annual_income).toLocaleString()}` : "N/A",
         date: app.created_at ? new Date(app.created_at).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "-",
         reason: app.remarks || "No reason provided",
-        trainingDate: normalizedStatusValue === "Training" ? trainingSchedule.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" }) : "Not scheduled",
+        trainingDate,
         attendance: cleanAttendance,
         result: app.evaluation_result || "Pending",
         secretaryRemarks: app.remarks || "No secretary remarks yet.",
@@ -426,7 +691,14 @@ const Member_Approvals = () => {
       if (a.status !== "Pending" && b.status === "Pending") return 1;
       return 0;
     });
-  }, [applications]);
+  }, [
+    applications,
+    activeTab,
+    rescheduledScheduleById,
+    sharedPmesSchedule,
+    sharedPmesScheduleError,
+    sharedPmesScheduleLoading,
+  ]);
 
   const rowsForActiveTab = formattedRows;
   const isTrainingTab = activeTab === "Training" || activeTab === "Reschedule";
@@ -489,10 +761,23 @@ const Member_Approvals = () => {
               ))}
             </div>
 
-            <div className="flex justify-between items-center p-5 text-sm">
+            <div className="flex flex-col gap-3 p-5 text-sm sm:flex-row sm:items-center sm:justify-between">
                <h2 className="text-lg font-bold text-gray-800">{isTrainingTab ? `${activeTab} Attendance & Membership Approval` : `${activeTab} Applications`}</h2>
-               <div className="text-xs text-gray-400">
-                  Showing {totalCount === 0 ? 0 : (page - 1) * LIMIT + 1}-{Math.min(page * LIMIT, totalCount)} of {totalCount} applications
+               <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs text-gray-500">
+                    Showing {totalCount === 0 ? 0 : (page - 1) * LIMIT + 1}-{Math.min(page * LIMIT, totalCount)} of {totalCount} applications
+                  </div>
+                  {activeTab === "Pending" && portalRole === "bod" && (
+                    <button
+                      type="button"
+                      onClick={openPmesSchedule}
+                      className="inline-flex items-center gap-2 rounded-lg bg-[#2E7A2A] px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#245f21] focus:outline-none focus:ring-2 focus:ring-green-700 focus:ring-offset-2"
+                      aria-haspopup="dialog"
+                    >
+                      <CalendarDays size={10} aria-hidden="true" />
+                      PMES Schedule
+                    </button>
+                  )}
                </div>
             </div>
 
@@ -590,6 +875,265 @@ const Member_Approvals = () => {
           </div>
         </main>
       </div>
+
+      {isPmesScheduleOpen && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-gray-900/60 p-4 backdrop-blur-sm">
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pmes-schedule-title"
+            tabIndex={-1}
+            className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+            onKeyDown={(event) => {
+              if (event.key === "Escape") closePmesSchedule();
+            }}
+          >
+            <header className="flex items-start justify-between gap-4 border-b border-gray-200 bg-gray-50 px-6 py-5">
+              <div>
+                <h2 id="pmes-schedule-title" className="text-xl font-bold text-gray-900">
+                  PMES Schedule
+                </h2>
+                <p className="mt-1 text-sm text-gray-600">
+                  Set the cooperative's current Pre-Membership Education Seminar schedule.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closePmesSchedule}
+                disabled={isPmesScheduleSaving}
+                autoFocus
+                className="rounded-lg p-2 text-gray-500 transition-colors hover:bg-gray-200 hover:text-gray-800 focus:outline-none focus:ring-2 focus:ring-green-700 disabled:cursor-not-allowed disabled:opacity-50"
+                aria-label="Close PMES schedule"
+              >
+                <X size={18} aria-hidden="true" />
+              </button>
+            </header>
+
+            <div className="overflow-y-auto px-6 py-5">
+              {!isPmesScheduleLoading && pmesNotificationReport && (
+                <div
+                  className={`mb-5 rounded-lg border px-4 py-3 text-sm ${
+                    pmesNotificationReport.failed > 0
+                      ? "border-amber-300 bg-amber-50 text-amber-900"
+                      : "border-green-200 bg-green-50 text-green-900"
+                  }`}
+                  role={pmesNotificationReport.failed > 0 ? "alert" : "status"}
+                >
+                  <p>
+                    {pmesNotificationReport.failed > 0
+                      ? `The schedule was saved. ${pmesNotificationReport.sent} notice(s) sent; ${pmesNotificationReport.failed} failed.`
+                      : pmesNotificationReport.status === "unchanged"
+                        ? "The schedule was unchanged, so no notices were sent."
+                        : pmesNotificationReport.eligible === 0
+                          ? "The schedule was saved. No incomplete Training applicants needed a notice."
+                          : `The schedule was saved and ${pmesNotificationReport.sent} applicant(s) were notified.`}
+                  </p>
+                  {pmesNotificationReport.failures?.length > 0 && (
+                    <ul className="mt-2 max-h-40 list-disc space-y-1 overflow-y-auto pl-5">
+                      {pmesNotificationReport.failures.map((failure) => (
+                        <li key={failure.application_id}>
+                          {failure.member_name} ({failure.application_id}): {failure.reason}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+              {isPmesScheduleLoading ? (
+                <div className="flex items-center gap-3 py-8 text-sm text-gray-600" role="status">
+                  <span className="h-5 w-5 animate-spin rounded-full border-2 border-gray-300 border-t-green-700" />
+                  Loading the current schedule…
+                </div>
+              ) : pmesScheduleError ? (
+                <div className="space-y-4">
+                  <p className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800" role="alert">
+                    {pmesScheduleError}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={openPmesSchedule}
+                    className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-semibold text-gray-700 transition-colors hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-green-700"
+                  >
+                    Try again
+                  </button>
+                </div>
+              ) : isPmesScheduleEditing ? (
+                <form id="pmes-schedule-form" onSubmit={savePmesSchedule} className="space-y-5">
+                  {!pmesSchedule && (
+                    <p className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800">
+                      No PMES schedule has been set yet. Saving this form will set the shared schedule; it will not change any applicant's status.
+                    </p>
+                  )}
+                  {pmesSchedule && (
+                    <p className="text-sm text-gray-600">
+                      Changing this schedule updates the shared PMES details. It does not change application or attendance status.
+                    </p>
+                  )}
+                  {pmesScheduleEditError && (
+                    <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="alert">
+                      {pmesScheduleEditError}
+                    </p>
+                  )}
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <label className="block text-sm font-semibold text-gray-800">
+                      Training date
+                      <span className="mt-1.5 block text-xs font-medium text-gray-600">Choose a date based on PMES availability.</span>
+                      <input
+                        type="date"
+                        name="schedule_date"
+                        required
+                        min={localDateInputValue()}
+                        value={pmesScheduleForm.schedule_date}
+                        onChange={(event) => updatePmesScheduleFormField("schedule_date", event.target.value)}
+                        className="mt-2 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 py-2.5 text-sm font-normal text-gray-900 focus:border-green-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-green-700/30"
+                      />
+                    </label>
+                    <label className="block text-sm font-semibold text-gray-800">
+                      Start time
+                      <span className="mt-1.5 block text-xs font-medium text-gray-600">Use the cooperative's local time.</span>
+                      <input
+                        type="time"
+                        name="start_time"
+                        required
+                        value={pmesScheduleForm.start_time}
+                        onChange={(event) => updatePmesScheduleFormField("start_time", event.target.value)}
+                        className="mt-2 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 py-2.5 text-sm font-normal text-gray-900 focus:border-green-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-green-700/30"
+                      />
+                    </label>
+                  </div>
+                  <label className="block text-sm font-semibold text-gray-800">
+                    Venue
+                    <input
+                      type="text"
+                      name="venue"
+                      required
+                      maxLength={250}
+                      value={pmesScheduleForm.venue}
+                      onChange={(event) => updatePmesScheduleFormField("venue", event.target.value)}
+                      placeholder="Enter the PMES venue"
+                      className="mt-2 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 py-2.5 text-sm font-normal text-gray-900 placeholder:text-gray-500 focus:border-green-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-green-700/30"
+                    />
+                  </label>
+                  <label className="block text-sm font-semibold text-gray-800">
+                    Additional details <span className="font-normal text-gray-600">(optional)</span>
+                    <textarea
+                      name="details"
+                      rows={3}
+                      maxLength={2000}
+                      value={pmesScheduleForm.details}
+                      onChange={(event) => updatePmesScheduleFormField("details", event.target.value)}
+                      placeholder="What applicants should know or bring"
+                      className="mt-2 w-full resize-y rounded-lg border border-gray-300 bg-gray-50 px-3 py-2.5 text-sm font-normal text-gray-900 placeholder:text-gray-500 focus:border-green-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-green-700/30"
+                    />
+                    <span className="mt-1 block text-right text-xs font-normal text-gray-600">
+                      {pmesScheduleForm.details.length}/2000
+                    </span>
+                  </label>
+                </form>
+              ) : pmesSchedule ? (
+                <div className="space-y-5">
+                  <dl className="grid gap-5 sm:grid-cols-2">
+                    <div>
+                      <dt className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-gray-600">
+                        <CalendarDays size={15} aria-hidden="true" />
+                        Training date
+                      </dt>
+                      <dd className="mt-1.5 text-base font-semibold text-gray-900">
+                        {formatPmesDate(pmesSchedule.schedule_date)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-gray-600">
+                        <Clock3 size={15} aria-hidden="true" />
+                        Start time
+                      </dt>
+                      <dd className="mt-1.5 text-base font-semibold text-gray-900">
+                        {formatPmesTime(pmesSchedule.start_time)}
+                      </dd>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <dt className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-gray-600">
+                        <MapPin size={15} aria-hidden="true" />
+                        Venue
+                      </dt>
+                      <dd className="mt-1.5 text-base font-semibold text-gray-900">
+                        {pmesSchedule.venue}
+                      </dd>
+                    </div>
+                    {pmesSchedule.details && (
+                      <div className="sm:col-span-2">
+                        <dt className="text-xs font-bold uppercase tracking-wide text-gray-600">Additional details</dt>
+                        <dd className="mt-1.5 whitespace-pre-wrap text-sm leading-6 text-gray-800">
+                          {pmesSchedule.details}
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                </div>
+              ) : null}
+            </div>
+
+            <footer className="flex flex-wrap justify-end gap-3 border-t border-gray-200 bg-gray-50 px-6 py-4">
+              {isPmesScheduleEditing && !isPmesScheduleLoading && !pmesScheduleError ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={cancelPmesScheduleEdit}
+                    disabled={isPmesScheduleSaving}
+                    className="rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-semibold text-gray-700 transition-colors hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-green-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    form="pmes-schedule-form"
+                    disabled={isPmesScheduleSaving}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#2E7A2A] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#245f21] focus:outline-none focus:ring-2 focus:ring-green-700 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {isPmesScheduleSaving ? (
+                      <>
+                        <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/50 border-t-white" />
+                        Saving…
+                      </>
+                    ) : (
+                      <>
+                        <Save size={16} aria-hidden="true" />
+                        Save schedule
+                      </>
+                    )}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={closePmesSchedule}
+                    disabled={isPmesScheduleSaving}
+                    className="rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-semibold text-gray-700 transition-colors hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-green-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Close
+                  </button>
+                  {!isPmesScheduleLoading && !pmesScheduleError && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPmesScheduleError("");
+                        setPmesScheduleEditError("");
+                        setPmesNotificationReport(null);
+                        setIsPmesScheduleEditing(true);
+                      }}
+                      className="inline-flex items-center gap-2 rounded-lg bg-[#2E7A2A] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#245f21] focus:outline-none focus:ring-2 focus:ring-green-700 focus:ring-offset-2"
+                    >
+                      <Pencil size={16} aria-hidden="true" />
+                      {pmesSchedule ? "Edit schedule" : "Set schedule"}
+                    </button>
+                  )}
+                </>
+              )}
+            </footer>
+          </section>
+        </div>
+      )}
 
       {selectedEvaluationRow && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
