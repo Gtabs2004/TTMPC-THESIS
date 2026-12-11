@@ -21,8 +21,8 @@ import { useMigsLabel } from "../../hooks/useMigsLabel";
   LoanCalculatorModal
   -------------------
   Add-on interest formula (per TTMPC policy):
-      monthly_amortization = (principal / term) + (principal * 0.0083)
-      total_interest       = principal * 0.0083 * term
+      monthly_amortization = (principal / term) + (principal * configured_monthly_rate)
+      total_interest       = principal * configured_monthly_rate * term
       total_repayment      = principal + total_interest
 
   Renewal mode:
@@ -30,16 +30,12 @@ import { useMigsLabel } from "../../hooks/useMigsLabel";
       Read-only — no DB writes, no draft application.
 */
 
-const MONTHLY_INTEREST_FACTOR = 0.0083;
 const TERM_MIN = 1;
 const TERM_MAX = 60;
 const EMERGENCY_MAX_AMOUNT = 20000;
-const EMERGENCY_MONTHLY_RATE = 0.02;
 const EMERGENCY_SERVICE_FEE = 100;
 const EMERGENCY_CBU_RATE = 0.02;
 
-const BONUS_RATE_MIGS = 0.02;
-const BONUS_RATE_NON_MIGS = 0.03;
 const BONUS_SERVICE_FEE = 100;
 
 const LOAN_TYPES = [
@@ -54,12 +50,12 @@ const CONFIRMED_PAYMENT_STATUSES = new Set([
 
 // Builds the full diminishing-interest schedule for an emergency loan.
 // Returns an array of { month, principal, interest, total, balance } rows.
-function computeEmergencySchedule(principal, term) {
+function computeEmergencySchedule(principal, term, monthlyRate) {
   const rows = [];
   const monthlyPrincipal = principal / term;
   let balance = principal;
   for (let m = 1; m <= term; m++) {
-    const interest = balance * EMERGENCY_MONTHLY_RATE;
+    const interest = balance * monthlyRate;
     const total = monthlyPrincipal + interest;
     balance = Math.max(0, balance - monthlyPrincipal);
     rows.push({ month: m, principal: monthlyPrincipal, interest, total, balance });
@@ -121,6 +117,9 @@ const formatPHPCompact = (value) => {
   return formatPHP(n);
 };
 
+const formatMonthlyRate = (ratePercent) =>
+  `${Number(ratePercent).toLocaleString("en-PH", { maximumFractionDigits: 2 })}%/mo`;
+
 export default function LoanCalculatorModal({ open, onClose }) {
   const [loanType, setLoanType] = useState("CONSOLIDATED");
   const [loanAmount, setLoanAmount] = useState(100000);
@@ -133,8 +132,9 @@ export default function LoanCalculatorModal({ open, onClose }) {
   const [activeLoanError, setActiveLoanError] = useState("");
   const [renewalEnabled, setRenewalEnabled] = useState(false);
 
-  // Bonus loan specific state
-  const [bonusMonthlyRate, setBonusMonthlyRate] = useState(BONUS_RATE_MIGS);
+  const [interestRatePercent, setInterestRatePercent] = useState(null);
+  const [interestRateLoading, setInterestRateLoading] = useState(false);
+  const [interestRateError, setInterestRateError] = useState("");
 
   // Personalized eligibility ceiling — the same source data and formula the
   // real application forms use (share capital × MIGS multiplier). The
@@ -146,6 +146,9 @@ export default function LoanCalculatorModal({ open, onClose }) {
   // When switching loan types, reset amount and term to sensible defaults.
   const handleLoanTypeChange = (newType) => {
     setLoanType(newType);
+    setInterestRatePercent(null);
+    setInterestRateLoading(true);
+    setInterestRateError("");
     setIsCustomAmount(false);
     setShowFormula(false);
     setRenewalEnabled(false);
@@ -172,9 +175,46 @@ export default function LoanCalculatorModal({ open, onClose }) {
       setShowFormula(false);
       setMemberId(null);
       setShareCapital(null);
-      setBonusMonthlyRate(BONUS_RATE_MIGS);
+      setInterestRatePercent(null);
+      setInterestRateLoading(false);
+      setInterestRateError("");
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+
+    const loadInterestRate = async () => {
+      setInterestRateLoading(true);
+      setInterestRateError("");
+      setInterestRatePercent(null);
+
+      try {
+        const { data, error } = await supabase
+          .from("loan_types")
+          .select("interest_rate")
+          .eq("code", loanType)
+          .maybeSingle();
+
+        if (error) throw error;
+        const rate = Number(data?.interest_rate);
+        if (!Number.isFinite(rate) || rate <= 0) {
+          throw new Error(`No valid interest rate is configured for ${loanType} in Loan Policies.`);
+        }
+        if (!cancelled) setInterestRatePercent(rate);
+      } catch (error) {
+        if (!cancelled) {
+          setInterestRateError(error.message || `Unable to load the ${loanType} interest rate.`);
+        }
+      } finally {
+        if (!cancelled) setInterestRateLoading(false);
+      }
+    };
+
+    loadInterestRate();
+    return () => { cancelled = true; };
+  }, [open, loanType]);
 
   useEffect(() => {
     if (!open) return;
@@ -285,15 +325,7 @@ export default function LoanCalculatorModal({ open, onClose }) {
   // arrives could wrongly cap a MIGS member at 3×.
   const migsMultiplier = Number(migsLabel?.loan_multiplier) || 3;
 
-  // Bonus rate is driven by the member's MIGS classification (same label the
-  // real Bonus form uses). null = classification not resolved (not signed in),
-  // in which case the manual toggle stays available as a what-if fallback.
-  const isMigsMember = migsLabel
-    ? String(migsLabel.label || "").toLowerCase().startsWith("migs")
-    : null;
-  const bonusRate = isMigsMember === null
-    ? bonusMonthlyRate
-    : isMigsMember ? BONUS_RATE_MIGS : BONUS_RATE_NON_MIGS;
+  const monthlyRate = interestRatePercent === null ? null : interestRatePercent / 100;
   const eligibleCapacity = shareCapital == null ? 0 : shareCapital * migsMultiplier;
   // hasEligibilityData = prefill resolved AND migs label resolved
   const hasEligibilityData = memberId != null && migsLabel != null && shareCapital != null;
@@ -302,12 +334,12 @@ export default function LoanCalculatorModal({ open, onClose }) {
   const result = useMemo(() => {
     const principal = Number(loanAmount || 0);
     const t = Number(term || 0);
-    if (!principal || !t) return null;
+    if (!principal || !t || monthlyRate === null) return null;
 
     if (loanType === "EMERGENCY") {
       if (principal > EMERGENCY_MAX_AMOUNT) return null;
       if (t !== 6 && t !== 12) return null;
-      const schedule = computeEmergencySchedule(principal, t);
+      const schedule = computeEmergencySchedule(principal, t, monthlyRate);
       const totalInterest = schedule.reduce((s, r) => s + r.interest, 0);
       const totalRepayment = principal + totalInterest;
       const serviceFee = EMERGENCY_SERVICE_FEE;
@@ -315,34 +347,40 @@ export default function LoanCalculatorModal({ open, onClose }) {
       const netRelease = principal - serviceFee - cbuDeduction;
       const firstMonthly = schedule[0]?.total ?? 0;
       const lastMonthly = schedule[schedule.length - 1]?.total ?? 0;
-      return { type: "EMERGENCY", principal, term: t, schedule, totalInterest, totalRepayment, serviceFee, cbuDeduction, netRelease, firstMonthly, lastMonthly };
+      return { type: "EMERGENCY", principal, term: t, ratePercent: interestRatePercent, schedule, totalInterest, totalRepayment, serviceFee, cbuDeduction, netRelease, firstMonthly, lastMonthly };
     }
 
     if (loanType === "BONUS") {
       if (!t || t < 1) return null;
-      const schedule = computeBonusSchedule(principal, t, bonusRate);
+      const schedule = computeBonusSchedule(principal, t, monthlyRate);
       const totalInterest = schedule[schedule.length - 1]?.cumulativeInterest ?? 0;
       const lumpSumDue = principal + totalInterest;
       const serviceFee = BONUS_SERVICE_FEE;
       const netRelease = principal - serviceFee;
-      return { type: "BONUS", principal, term: t, rate: bonusRate, schedule, totalInterest, lumpSumDue, serviceFee, netRelease };
+      return { type: "BONUS", principal, term: t, ratePercent: interestRatePercent, schedule, totalInterest, lumpSumDue, serviceFee, netRelease };
     }
 
     // Consolidated — add-on interest
-    const monthly = principal / t + principal * MONTHLY_INTEREST_FACTOR;
-    const totalInterest = principal * MONTHLY_INTEREST_FACTOR * t;
+    const monthly = principal / t + principal * monthlyRate;
+    const totalInterest = principal * monthlyRate * t;
     const totalRepayment = principal + totalInterest;
 
     const renewalActive = renewalEnabled && !!activeLoan;
     const remainingBalance = renewalActive ? Number(activeLoan.remaining || 0) : 0;
     const netProceeds = renewalActive ? principal - remainingBalance : principal;
 
-    return { type: "CONSOLIDATED", principal, term: t, monthly, totalInterest, totalRepayment, renewalActive, remainingBalance, netProceeds };
-  }, [loanType, loanAmount, term, bonusRate, renewalEnabled, activeLoan]);
+    return { type: "CONSOLIDATED", principal, term: t, ratePercent: interestRatePercent, monthly, totalInterest, totalRepayment, renewalActive, remainingBalance, netProceeds };
+  }, [loanType, loanAmount, term, monthlyRate, interestRatePercent, renewalEnabled, activeLoan]);
 
   if (!open) return null;
 
   const amountNum = Number(loanAmount || 0);
+  const rateIsLoading = interestRateLoading || (interestRatePercent === null && !interestRateError);
+  const rateDescription = rateIsLoading
+    ? "Loading configured rate..."
+    : interestRateError
+      ? "Configured rate unavailable"
+      : `${formatMonthlyRate(interestRatePercent)} interest`;
   const exceedsCapitalLimit =
     hasEligibilityData && amountNum > 0 && amountNum > eligibleCapacity;
 
@@ -395,12 +433,12 @@ export default function LoanCalculatorModal({ open, onClose }) {
             </div>
             {loanType === "EMERGENCY" && (
               <p className="text-[11px] text-sky-700 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/20 border border-sky-200 dark:border-sky-800/60 rounded-lg px-2.5 py-1.5 mt-2 leading-snug">
-                Max ₱20,000 · 6 or 12 months · 2% diminishing interest/month · ₱100 service fee + 2% CBU deducted upon release.
+                Max ₱20,000 · 6 or 12 months · {rateDescription}{!rateIsLoading && !interestRateError ? " (diminishing)" : ""} · ₱100 service fee + 2% CBU deducted upon release.
               </p>
             )}
             {loanType === "BONUS" && (
               <p className="text-[11px] text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/60 rounded-lg px-2.5 py-1.5 mt-2 leading-snug">
-                DepEd members only · Single-shot repayment in May or November · 2%/mo (MIGS) or 3%/mo (Non-MIGS) · ₱100 service fee deducted upon release.
+                DepEd members only · Single-shot repayment in May or November · {rateDescription} · ₱100 service fee deducted upon release.
               </p>
             )}
           </div>
@@ -555,44 +593,18 @@ export default function LoanCalculatorModal({ open, onClose }) {
                   />
                   <span className="text-[11px] text-gray-400 dark:text-mdark-text-muted">months (1–12)</span>
                 </div>
-                {/* Rate toggle */}
+                {/* Current database rate */}
                 <div className="mt-3">
                   <p className="text-[10px] font-bold text-gray-500 dark:text-mdark-text-secondary uppercase tracking-wider mb-1.5">Interest Rate</p>
-                  {isMigsMember !== null ? (
-                    <div className="flex items-center justify-between rounded-xl border border-[#D8EBD3] dark:border-mdark-accent/30 bg-[#F3F9F1] dark:bg-mdark-accent/15 px-3 py-2.5">
-                      <div>
-                        <p className="text-xs font-bold text-gray-800 dark:text-mdark-text">
-                          {isMigsMember ? "MIGS Member" : "Non-MIGS Member"}
-                        </p>
-                        <p className="text-[11px] text-gray-500 dark:text-mdark-text-secondary">
-                          Detected automatically from your classification{migsLabel?.label === "Unscored" ? " (not yet scored — treated as Non-MIGS)" : ""}.
-                        </p>
-                      </div>
-                      <span className="text-sm font-extrabold text-member-green dark:text-mdark-accent">
-                        {bonusRate * 100}%/mo
-                      </span>
+                  <div className="flex items-center justify-between rounded-xl border border-[#D8EBD3] dark:border-mdark-accent/30 bg-[#F3F9F1] dark:bg-mdark-accent/15 px-3 py-2.5">
+                    <div>
+                      <p className="text-xs font-bold text-gray-800 dark:text-mdark-text">Current Bonus Loan policy rate</p>
+                      <p className="text-[11px] text-gray-500 dark:text-mdark-text-secondary">Loaded from Loan Policies</p>
                     </div>
-                  ) : (
-                  <div className="grid grid-cols-2 gap-2">
-                    {[
-                      { label: "2%/mo — MIGS Member", rate: BONUS_RATE_MIGS },
-                      { label: "3%/mo — Non-MIGS", rate: BONUS_RATE_NON_MIGS },
-                    ].map(({ label, rate }) => (
-                      <button
-                        key={rate}
-                        type="button"
-                        onClick={() => setBonusMonthlyRate(rate)}
-                        className={`text-xs font-bold py-2 px-2 rounded-xl border transition-colors text-center leading-tight ${
-                          bonusMonthlyRate === rate
-                            ? "bg-member-green text-white border-member-green dark:bg-mdark-accent dark:border-mdark-accent shadow-sm"
-                            : "bg-white dark:bg-mdark-elevated text-gray-600 dark:text-mdark-text-secondary border-gray-200 dark:border-mdark-border hover:border-[#66B538] dark:hover:border-green-500 hover:text-member-green dark:hover:text-mdark-accent"
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
+                    <span className="text-sm font-extrabold text-member-green dark:text-mdark-accent">
+                      {rateIsLoading ? "Loading…" : interestRateError ? "Unavailable" : formatMonthlyRate(interestRatePercent)}
+                    </span>
                   </div>
-                  )}
                 </div>
               </>
             ) : (
@@ -644,7 +656,27 @@ export default function LoanCalculatorModal({ open, onClose }) {
           </div>
 
           {/* Results panel */}
-          {result ? (
+          {rateIsLoading || interestRateError ? (
+            <div
+              className={`rounded-2xl border py-8 px-4 text-center ${
+                interestRateError
+                  ? "border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20"
+                  : "border-gray-100 dark:border-mdark-border bg-gray-50 dark:bg-mdark-elevated/60"
+              }`}
+              role={interestRateError ? "alert" : "status"}
+              aria-live="polite"
+            >
+              <p className={`text-sm font-bold ${interestRateError ? "text-red-800 dark:text-red-300" : "text-gray-500 dark:text-mdark-text-secondary"}`}>
+                {interestRateError ? "Interest rate unavailable" : "Loading current interest rate…"}
+              </p>
+              <p className={`text-xs mt-1 ${interestRateError ? "text-red-700 dark:text-red-300" : "text-gray-400 dark:text-mdark-text-muted"}`}>
+                {interestRateError || "The calculator will update when the database rate is loaded."}
+              </p>
+              {interestRateError && (
+                <p className="text-xs text-red-700 dark:text-red-300 mt-1">Check Loan Policies, then reopen the calculator.</p>
+              )}
+            </div>
+          ) : result ? (
             result.type === "EMERGENCY" ? (
               <div className="rounded-2xl border border-[#D8EBD3] dark:border-mdark-accent/30 bg-[#F3F9F1] dark:bg-mdark-accent/15 overflow-hidden">
                 {/* Header — range since installments vary */}
@@ -687,7 +719,7 @@ export default function LoanCalculatorModal({ open, onClose }) {
 
                 {/* Month-by-month schedule — always visible */}
                 <div className="px-4 py-3 border-t border-[#D8EBD3] dark:border-mdark-accent/30">
-                  <p className="text-[10px] font-bold text-gray-400 dark:text-mdark-text-muted uppercase tracking-wider mb-2">Amortization Schedule (2% Diminishing)</p>
+                  <p className="text-[10px] font-bold text-gray-400 dark:text-mdark-text-muted uppercase tracking-wider mb-2">Amortization Schedule ({formatMonthlyRate(result.ratePercent)} diminishing)</p>
                   <table className="w-full text-[11px]">
                     <thead>
                       <tr className="bg-[#eaf5e4] dark:bg-mdark-accent/20 rounded">
@@ -732,7 +764,7 @@ export default function LoanCalculatorModal({ open, onClose }) {
                   </div>
                   <div className="flex items-center gap-1.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-gray-400 dark:text-mdark-text-muted" />
-                    <span className="text-[11px] text-gray-500 dark:text-mdark-text-secondary font-medium">Rate: <span className="font-bold text-gray-700 dark:text-mdark-text">2%/mo diminishing</span></span>
+                    <span className="text-[11px] text-gray-500 dark:text-mdark-text-secondary font-medium">Rate: <span className="font-bold text-gray-700 dark:text-mdark-text">{formatMonthlyRate(result.ratePercent)} diminishing</span></span>
                   </div>
                 </div>
               </div>
@@ -769,7 +801,7 @@ export default function LoanCalculatorModal({ open, onClose }) {
                 {/* Interest accrual table */}
                 <div className="px-4 py-3">
                   <p className="text-[10px] font-bold text-gray-400 dark:text-mdark-text-muted uppercase tracking-wider mb-2">
-                    Interest Accrual ({result.rate * 100}%/mo · single-shot repayment)
+                    Interest Accrual ({formatMonthlyRate(result.ratePercent)} · single-shot repayment)
                   </p>
                   <table className="w-full text-[11px]">
                     <thead>
@@ -811,7 +843,7 @@ export default function LoanCalculatorModal({ open, onClose }) {
                   </div>
                   <div className="flex items-center gap-1.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-gray-400 dark:text-mdark-text-muted" />
-                    <span className="text-[11px] text-gray-500 dark:text-mdark-text-secondary font-medium">Rate: <span className="font-bold text-gray-700 dark:text-mdark-text">{result.rate * 100}%/mo flat</span></span>
+                    <span className="text-[11px] text-gray-500 dark:text-mdark-text-secondary font-medium">Rate: <span className="font-bold text-gray-700 dark:text-mdark-text">{formatMonthlyRate(result.ratePercent)} flat</span></span>
                   </div>
                 </div>
               </div>
@@ -856,13 +888,13 @@ export default function LoanCalculatorModal({ open, onClose }) {
                   </button>
                   {showFormula && (
                     <div className="px-4 pb-3 space-y-1.5 text-xs">
-                      <p className="text-[10px] font-bold text-gray-400 dark:text-mdark-text-muted uppercase tracking-wider mb-2">Interest Computation (Add-on, 0.83%/mo)</p>
+                      <p className="text-[10px] font-bold text-gray-400 dark:text-mdark-text-muted uppercase tracking-wider mb-2">Interest Computation (Add-on, {formatMonthlyRate(result.ratePercent)})</p>
                       <FormulaRow label="Principal" value={formatPHP(result.principal)} />
-                      <FormulaRow label="× Interest rate" value="0.83% / month" />
+                      <FormulaRow label="× Interest rate" value={formatMonthlyRate(result.ratePercent)} />
                       <FormulaRow label={`× Term (${result.term} months)`} value={`= ${formatPHP(result.totalInterest)}`} highlight />
                       <div className="border-t border-dashed border-[#D8EBD3] dark:border-mdark-accent/30 pt-1.5 mt-1.5 space-y-1">
                         <FormulaRow label="Principal ÷ Term" value={formatPHP(result.principal / result.term)} />
-                        <FormulaRow label="+ Monthly interest" value={formatPHP(result.principal * MONTHLY_INTEREST_FACTOR)} />
+                        <FormulaRow label="+ Monthly interest" value={formatPHP(result.principal * (result.ratePercent / 100))} />
                         <FormulaRow label="= Monthly amortization" value={formatPHP(result.monthly)} highlight />
                       </div>
                     </div>
@@ -877,7 +909,7 @@ export default function LoanCalculatorModal({ open, onClose }) {
                   </div>
                   <div className="flex items-center gap-1.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-gray-400 dark:text-mdark-text-muted" />
-                    <span className="text-[11px] text-gray-500 dark:text-mdark-text-secondary font-medium">Rate: <span className="font-bold text-gray-700 dark:text-mdark-text">0.83%/mo add-on</span></span>
+                    <span className="text-[11px] text-gray-500 dark:text-mdark-text-secondary font-medium">Rate: <span className="font-bold text-gray-700 dark:text-mdark-text">{formatMonthlyRate(result.ratePercent)} add-on</span></span>
                   </div>
                 </div>
 

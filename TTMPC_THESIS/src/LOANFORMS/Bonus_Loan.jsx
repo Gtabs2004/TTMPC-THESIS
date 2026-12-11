@@ -3,7 +3,7 @@ import { Download } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import LoanSubmittedDialog from '../components/LoanSubmittedDialog';
 import { createUniqueControlNumber, fetchLoanForRevisionEdit, fetchLoanPrefill, resubmitLoanRevision, submitUnifiedLoan } from './loanSubmission';
-import { buildBonusPayload, computeLoan } from './loanComputeApi';
+import { buildBonusPayload, computeLoan, formatMonthlyInterestRate } from './loanComputeApi';
 import { formatTinNumber, TIN_FORMATTED_MAX_LENGTH } from './tinFormat';
 import { useLoanEligibility } from '../hooks/useLoanEligibility';
 import { useNotification } from '../contex/NotificationContext';
@@ -458,9 +458,12 @@ function Bonus_Loan({ staffIntake = false }) {
       return;
     }
 
+    setComputation(null);
+    let cancelled = false;
     const timer = setTimeout(async () => {
       try {
         const data = await computeLoan(buildBonusPayload(formData, !isNonMemberBonus));
+        if (cancelled) return;
         setFeeBreakdown(data?.deductions ? { ...data.deductions, net_proceeds: data.net_proceeds } : null);
         const firstRow = data?.monthly_breakdown?.[0];
         setComputation(firstRow ? {
@@ -468,19 +471,22 @@ function Bonus_Loan({ staffIntake = false }) {
           term,
           totalPayable: Number(data.monthly_amortization || 0),
           totalInterest: Number(data.total_interest || 0),
-          ratePercent: term > 0 ? ((Number(firstRow.interest_component || 0) / term) / principal) * 100 : 0,
+          ratePercent: data?.interest_rate_percent ?? null,
         } : null);
         setFormData((prev) => ({
           ...prev,
           monthly_amortization: data?.monthly_amortization ? String(data.monthly_amortization) : prev.monthly_amortization,
           total_interest: data?.total_interest ? String(data.total_interest) : prev.total_interest,
         }));
-      } catch (_err) {
-        // Keep form usable even if compute API is temporarily unavailable.
+      } catch {
+        if (!cancelled) setComputation(null);
       }
     }, 350);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [formData.loan_amount_numeric, formData.loan_term_months, formData.payment_start_date]);
 
   // Decision 3.3-1 (confirmed 2026-10-23): Bonus applications are open all
@@ -845,7 +851,7 @@ function Bonus_Loan({ staffIntake = false }) {
                       {[
                         ['Loan Amount', peso(computation.principal)],
                         ['Months to Bonus', `${computation.term} month${computation.term === 1 ? '' : 's'}`],
-                        ['Interest Rate', `${computation.ratePercent.toFixed(2).replace(/\.?0+$/, '')}% per month`],
+                        ['Interest Rate', formatMonthlyInterestRate(computation.ratePercent)],
                       ].map(([label, value]) => (
                         <div key={label} className="flex justify-between">
                           <span className="text-gray-600">{label}</span>

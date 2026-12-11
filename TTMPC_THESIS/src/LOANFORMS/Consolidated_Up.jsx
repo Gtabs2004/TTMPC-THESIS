@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import LoanSubmittedDialog from '../components/LoanSubmittedDialog';
 import { fetchLoanPrefill, insertLoanCollateralRows, submitUnifiedLoan } from './loanSubmission';
-import { buildConsolidatedPayload, clampTermMonths, computeLoan } from './loanComputeApi';
+import { buildConsolidatedPayload, clampTermMonths, computeLoan, formatMonthlyInterestRate } from './loanComputeApi';
 import { formatTinNumber, TIN_FORMATTED_MAX_LENGTH } from './tinFormat';
 import { supabase } from '../supabaseClient';
 import { classifyStress, recommendLoan, RECOMMENDED_STRESS_PCT, STRESS_INDEX_CEILING } from '../utils/stressIndex';
@@ -814,31 +814,53 @@ function Consolidated_Up() {
   }, [formData.loan_amount_numeric]);
 
   const [feeBreakdown, setFeeBreakdown] = useState(null);
+  const [interestRatePercent, setInterestRatePercent] = useState(null);
+  const [interestRateStatus, setInterestRateStatus] = useState('idle');
 
   useEffect(() => {
+    let cancelled = false;
     const principal = Number(formData.loan_amount_numeric || 0);
     const term = Number(formData.loan_term_months || 0);
 
     if (!principal || !term) {
       setFormData((prev) => ({ ...prev, monthly_amortization: '' }));
       setFeeBreakdown(null);
-      return;
+      setInterestRatePercent(null);
+      setInterestRateStatus('idle');
+      return () => {
+        cancelled = true;
+      };
     }
 
+    setInterestRatePercent(null);
+    setInterestRateStatus('loading');
     const timer = setTimeout(async () => {
       try {
         const data = await computeLoan(buildConsolidatedPayload(formData));
+        if (cancelled) return;
+        const rate = Number(data?.interest_rate_percent);
+        if (Number.isFinite(rate) && rate > 0) {
+          setInterestRatePercent(rate);
+          setInterestRateStatus('ready');
+        } else {
+          setInterestRateStatus('error');
+        }
         setFeeBreakdown(data?.deductions ? { ...data.deductions, net_proceeds: data.net_proceeds } : null);
         setFormData((prev) => ({
           ...prev,
           monthly_amortization: data?.monthly_amortization ? String(data.monthly_amortization) : prev.monthly_amortization,
           total_interest: data?.total_interest ? String(data.total_interest) : prev.total_interest,
         }));
-      } catch (_err) {
+      } catch {
+        if (cancelled) return;
+        setInterestRateStatus('error');
       }
     }, 350);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [formData.loan_amount_numeric, formData.loan_term_months]);
 
   const submitApplication = async () => {
@@ -1679,7 +1701,15 @@ function Consolidated_Up() {
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-gray-500">Interest Rate</span>
-                    <span className="font-semibold text-gray-900">0.83%</span>
+                    <span className="font-semibold text-gray-900">
+                      {interestRateStatus === 'ready'
+                        ? formatMonthlyInterestRate(interestRatePercent)
+                        : interestRateStatus === 'loading'
+                          ? 'Loading...'
+                          : interestRateStatus === 'error'
+                            ? 'Unavailable'
+                            : '—'}
+                    </span>
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-gray-500">Total Amortization / Month</span>

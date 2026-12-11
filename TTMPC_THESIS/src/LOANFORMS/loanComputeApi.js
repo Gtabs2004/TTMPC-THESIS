@@ -50,6 +50,12 @@ const extractInterestRate = (row) => {
   return Number.isFinite(normalized) && normalized > 0 ? normalized : null;
 };
 
+export const formatMonthlyInterestRate = (rate) => {
+  const numericRate = Number(rate);
+  if (!Number.isFinite(numericRate) || numericRate <= 0) return 'Unavailable';
+  return `${numericRate.toFixed(2).replace(/\.?0+$/, '')}% per month`;
+};
+
 // Fee policy fallbacks. Used only if loan_fee_policies has no row for the
 // loan type (e.g., the migration has not been run yet). Mirrors the values
 // the policy table is seeded with.
@@ -86,12 +92,6 @@ const FEE_POLICY_FALLBACKS = {
     insurance_per_thousand: 0,
     notarial_fee: 0,
   },
-};
-
-// Default interest rates (percent per month) to use when `loan_types` row
-// is missing or not readable by the client. Emergency historically uses 2%.
-const DEFAULT_INTEREST_RATES = {
-  EMERGENCY: 2,
 };
 
 const resolveFeePolicy = async (loanTypeCode) => {
@@ -153,12 +153,6 @@ const resolveLoanTypeInterestRate = async (loanTypeCode, loanTypeName) => {
         .maybeSingle()
     );
     if (byName !== null) return byName;
-  }
-
-  // Final fallback: use hard-coded defaults if available (avoids breaking
-  // local computation when DB rows are missing or RLS blocks read access).
-  if (code && Object.prototype.hasOwnProperty.call(DEFAULT_INTEREST_RATES, code)) {
-    return DEFAULT_INTEREST_RATES[code];
   }
 
   return null;
@@ -308,6 +302,7 @@ const computeLoanLocally = async (payload) => {
     loan_type: loanType,
     principal: money(principal),
     term_months: termMonths,
+    interest_rate_percent: interestRatePercent,
     monthly_amortization: money(monthlyAmortization),
     total_interest: totalInterest,
     total_deductions: totalDeductions,

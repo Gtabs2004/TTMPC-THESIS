@@ -2,7 +2,7 @@
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import LoanSubmittedDialog from '../components/LoanSubmittedDialog';
 import { fetchLoanForRevisionEdit, fetchLoanPrefill, insertLoanCollateralRows, resubmitLoanRevision, submitUnifiedLoan } from './loanSubmission';
-import { buildConsolidatedPayload, clampTermMonths, computeLoan } from './loanComputeApi';
+import { buildConsolidatedPayload, clampTermMonths, computeLoan, formatMonthlyInterestRate } from './loanComputeApi';
 import { formatTinNumber, TIN_FORMATTED_MAX_LENGTH } from './tinFormat';
 import { supabase } from '../supabaseClient';
 import { classifyStress, recommendLoan, RECOMMENDED_STRESS_PCT, STRESS_INDEX_CEILING } from '../utils/stressIndex';
@@ -73,8 +73,6 @@ const CONSOLIDATED_LOAN_AMOUNT_OPTIONS = Array.from(
   { length: ((470000 - 10000) / 5000) + 1 },
   (_, index) => String(10000 + (index * 5000))
 );
-
-const formatLoanAmountOption = (amount) => Number(amount).toLocaleString('en-PH');
 
 function Consolidated_Loan() {
   const navigate = useNavigate();
@@ -583,18 +581,11 @@ function Consolidated_Loan() {
         eligibilityPass: true,
       };
 
-  /*
-    Loan amount dropdown restriction
-    --------------------------------
-    Computes the live capacity ceiling (without needing an evaluation
-    pass) so the <select> below can hide options the member cannot
-    qualify for. Mirrors the formula used inside evaluateLoan().
-  */
-  const dropdownLoanCapacity = (() => {
+  const loanAmountCapacity = (() => {
     const shareCapital = Number(formData.share_capital || 0);
     if (!shareCapital) return Infinity; // no restriction until share capital is known
     // Use the live MIGS multiplier when the label is loaded; otherwise hold off
-    // (Infinity) so the dropdown isn't artificially capped before classification arrives.
+    // (Infinity) so the amount field isn't artificially capped before classification arrives.
     if (!migsLabel) return Infinity;
     const multiplier = Number(migsLabel.loan_multiplier) || 3;
     if (isRenewal) {
@@ -603,8 +594,6 @@ function Consolidated_Loan() {
     }
     return shareCapital * multiplier;
   })();
-
-  const isAmountAllowed = (amount) => Number(amount) <= dropdownLoanCapacity;
 
   // For a renewal, recommendLoan()'s amount is only net-pay/capacity aware --
   // it doesn't know the member has an existing balance to pay off. Without a
@@ -620,7 +609,7 @@ function Consolidated_Loan() {
 
   const loanRecommendation = recommendLoan({
     netPay: Number(formData.latest_net_pay || 0),
-    capacity: dropdownLoanCapacity,
+    capacity: loanAmountCapacity,
     minAmount: Math.max(Number(CONSOLIDATED_LOAN_AMOUNT_OPTIONS[0]), renewalPayoffFloor),
     maxAmount: Number(CONSOLIDATED_LOAN_AMOUNT_OPTIONS[CONSOLIDATED_LOAN_AMOUNT_OPTIONS.length - 1]),
     step: 5000,
@@ -637,13 +626,6 @@ function Consolidated_Loan() {
       loan_term_months: String(rec.term),
     }));
   };
-
-  useEffect(() => {
-    const current = Number(formData.loan_amount_numeric || 0);
-    if (current && current > dropdownLoanCapacity) {
-      setFormData((prev) => ({ ...prev, loan_amount_numeric: '' }));
-    }
-  }, [dropdownLoanCapacity]);
 
   useEffect(() => {
     const principal = Number(formData.loan_amount_numeric || 0);
@@ -980,32 +962,53 @@ function Consolidated_Loan() {
   }, [formData.loan_amount_numeric]);
 
   const [feeBreakdown, setFeeBreakdown] = useState(null);
+  const [interestRatePercent, setInterestRatePercent] = useState(null);
+  const [interestRateStatus, setInterestRateStatus] = useState('idle');
 
   useEffect(() => {
+    let cancelled = false;
     const principal = Number(formData.loan_amount_numeric || 0);
     const term = Number(formData.loan_term_months || 0);
 
     if (!principal || !term) {
       setFormData((prev) => ({ ...prev, monthly_amortization: '' }));
       setFeeBreakdown(null);
-      return;
+      setInterestRatePercent(null);
+      setInterestRateStatus('idle');
+      return () => {
+        cancelled = true;
+      };
     }
 
+    setInterestRatePercent(null);
+    setInterestRateStatus('loading');
     const timer = setTimeout(async () => {
       try {
         const data = await computeLoan(buildConsolidatedPayload(formData));
+        if (cancelled) return;
+        const rate = Number(data?.interest_rate_percent);
+        if (Number.isFinite(rate) && rate > 0) {
+          setInterestRatePercent(rate);
+          setInterestRateStatus('ready');
+        } else {
+          setInterestRateStatus('error');
+        }
         setFeeBreakdown(data?.deductions ? { ...data.deductions, net_proceeds: data.net_proceeds } : null);
         setFormData((prev) => ({
           ...prev,
           monthly_amortization: data?.monthly_amortization ? String(data.monthly_amortization) : prev.monthly_amortization,
           total_interest: data?.total_interest ? String(data.total_interest) : prev.total_interest,
         }));
-      } catch (_err) {
-        // Keep form usable even if compute API is temporarily unavailable.
+      } catch {
+        if (cancelled) return;
+        setInterestRateStatus('error');
       }
     }, 350);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [formData.loan_amount_numeric, formData.loan_term_months]);
 
   // 3. LOGIC: Database Insertion
@@ -1343,7 +1346,7 @@ function Consolidated_Loan() {
             </div>
             <div>
               <label className={labelStyles}>Share Capital <span className="text-red-500">*</span></label>
-              <div className="relative"><span className="absolute left-3 top-2 text-gray-400 text-xs">₱</span><input type="text" inputMode="decimal" name="share_capital" value={formatWithCommas(formData.share_capital)} onChange={(e) => handleChange({ target: { name: e.target.name, value: stripCommas(e.target.value) } })} className={`${inputClassFor('share_capital')} pl-7 ${!isLockedField('share_capital') && previewShareCapital > 0 && Number.isFinite(dropdownLoanCapacity) ? 'bg-[#E9F7DE] border-primary' : ''}`} required {...lockedInputProps('share_capital')} /></div>
+              <div className="relative"><span className="absolute left-3 top-2 text-gray-400 text-xs">₱</span><input type="text" inputMode="decimal" name="share_capital" value={formatWithCommas(formData.share_capital)} onChange={(e) => handleChange({ target: { name: e.target.name, value: stripCommas(e.target.value) } })} className={`${inputClassFor('share_capital')} pl-7 ${!isLockedField('share_capital') && previewShareCapital > 0 && Number.isFinite(loanAmountCapacity) ? 'bg-[#E9F7DE] border-primary' : ''}`} required {...lockedInputProps('share_capital')} /></div>
             </div>
             <div className="md:col-span-3"><label className={labelStyles}>Residence Address <span className="text-red-500">*</span></label><input type="text" name="residence_address" value={formData.residence_address} onChange={handleChange} className={inputClassFor('residence_address')} required {...lockedInputProps('residence_address')} /></div>
             <div><label className={labelStyles}>Date of Birth <span className="text-red-500">*</span></label><input type="date" name="date_of_birth" value={formData.date_of_birth} onChange={handleChange} className={inputClassFor('date_of_birth')} required {...lockedInputProps('date_of_birth')} /></div>
@@ -1435,32 +1438,25 @@ function Consolidated_Loan() {
                 readOnly
                 tabIndex={-1}
                 aria-readonly
-                title="Auto-generated from the selected loan amount."
+                title="Auto-generated from the entered loan amount."
                 className="border border-gray-200 rounded-md px-3 py-1.5 outline-none bg-gray-100 text-gray-600 text-sm mx-0 my-2 w-full sm:mx-2 sm:my-0 sm:w-[22rem] inline-block align-middle cursor-not-allowed select-text"
               />
               <div className="inline-flex items-center relative mr-2 align-middle leading-none">
-                <select
+                <span className="absolute left-3 text-gray-400 text-xs font-medium">Php</span>
+                <input
+                  type="number"
                   name="loan_amount_numeric"
                   value={formData.loan_amount_numeric}
                   onChange={handleChange}
-                  className="border border-gray-300 rounded-md px-3 py-1.5 focus:ring-2 focus:ring-primary outline-none bg-white text-sm transition-all w-full sm:w-48"
+                  min="10000"
+                  max={Math.min(loanAmountCapacity, Number(CONSOLIDATED_LOAN_AMOUNT_OPTIONS[CONSOLIDATED_LOAN_AMOUNT_OPTIONS.length - 1]))}
+                  step="1"
+                  inputMode="numeric"
+                  placeholder="Enter amount"
+                  aria-label="Loan amount in pesos"
+                  className="border border-gray-300 rounded-md pl-10 pr-3 py-1.5 focus:ring-2 focus:ring-primary outline-none bg-white text-sm transition-all w-full sm:w-48"
                   required
-                >
-                  <option value="">Select Amount</option>
-                  {CONSOLIDATED_LOAN_AMOUNT_OPTIONS.map((amount) => {
-                    const allowed = isAmountAllowed(amount);
-                    return (
-                      <option
-                        key={amount}
-                        value={amount}
-                        disabled={!allowed}
-                        style={!allowed ? { color: '#9ca3af' } : undefined}
-                      >
-                        {formatLoanAmountOption(amount)}{!allowed ? ' — exceeds capacity' : ''}
-                      </option>
-                    );
-                  })}
-                </select>
+                />
               </div>
               for the purpose of
               <select 
@@ -1740,35 +1736,20 @@ function Consolidated_Loan() {
                 readOnly
                 tabIndex={-1}
                 aria-readonly
-                title="Auto-generated from the selected loan amount."
+                title="Auto-generated from the entered loan amount."
                 className="border border-gray-200 rounded-md px-3 py-1.5 outline-none bg-gray-100 text-gray-600 text-sm mx-2 w-full sm:w-56 inline-block align-middle cursor-not-allowed select-text"
               />
               
               <br className="hidden md:block" />
 
               <div className="inline-flex items-center relative mr-2 align-middle leading-none">
-                <select
-                  name="loan_amount_numeric"
-                  value={formData.loan_amount_numeric}
-                  onChange={handleChange}
-                  className="border border-gray-300 rounded-md px-3 py-1.5 focus:ring-2 focus:ring-primary outline-none bg-white text-sm transition-all w-full sm:w-48"
-                  required
-                >
-                  <option value="">Select Amount</option>
-                  {CONSOLIDATED_LOAN_AMOUNT_OPTIONS.map((amount) => {
-                    const allowed = isAmountAllowed(amount);
-                    return (
-                      <option
-                        key={amount}
-                        value={amount}
-                        disabled={!allowed}
-                        style={!allowed ? { color: '#9ca3af' } : undefined}
-                      >
-                        {formatLoanAmountOption(amount)}{!allowed ? ' — exceeds capacity' : ''}
-                      </option>
-                    );
-                  })}
-                </select>
+                <input
+                  type="text"
+                  value={formData.loan_amount_numeric ? Number(formData.loan_amount_numeric).toLocaleString('en-PH') : ''}
+                  readOnly
+                  aria-label="Loan amount"
+                  className="border border-gray-200 rounded-md px-3 py-1.5 outline-none bg-gray-100 text-gray-600 text-sm transition-all w-full sm:w-48"
+                />
               </div>
               from <span className="text-blue-600 font-medium">my monthly salary every month OR from my monthly income </span>
               and until the loan is fully paid.
@@ -1967,7 +1948,15 @@ function Consolidated_Loan() {
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-gray-500">Interest Rate</span>
-                    <span className="font-semibold text-gray-900">0.83%</span>
+                    <span className="font-semibold text-gray-900">
+                      {interestRateStatus === 'ready'
+                        ? formatMonthlyInterestRate(interestRatePercent)
+                        : interestRateStatus === 'loading'
+                          ? 'Loading...'
+                          : interestRateStatus === 'error'
+                            ? 'Unavailable'
+                            : '—'}
+                    </span>
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-gray-500">Total Amortization / Month</span>

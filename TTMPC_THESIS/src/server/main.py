@@ -658,6 +658,7 @@ class LoanComputeResponse(BaseModel):
     loan_type: str
     principal: Decimal
     term_months: int
+    interest_rate_percent: Decimal
     monthly_amortization: Decimal
     total_interest: Decimal
     total_deductions: Decimal
@@ -2246,6 +2247,7 @@ async def compute_loan(payload: LoanComputeRequest):
             loan_type=payload.loan_type,
             principal=money(principal),
             term_months=term,
+            interest_rate_percent=monthly_rate * Decimal("100"),
             monthly_amortization=monthly_amortization,
             total_interest=total_interest,
             total_deductions=total_deductions,

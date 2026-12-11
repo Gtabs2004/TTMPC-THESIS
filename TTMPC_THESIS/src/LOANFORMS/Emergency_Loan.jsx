@@ -3,7 +3,7 @@ import { Download } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import LoanSubmittedDialog from '../components/LoanSubmittedDialog';
 import { fetchLoanForRevisionEdit, fetchLoanPrefill, resubmitLoanRevision, submitUnifiedLoan } from './loanSubmission';
-import { buildEmergencyPayload, computeLoan } from './loanComputeApi';
+import { buildEmergencyPayload, computeLoan, formatMonthlyInterestRate } from './loanComputeApi';
 import { formatTinNumber, TIN_FORMATTED_MAX_LENGTH } from './tinFormat';
 import { supabase } from '../supabaseClient';
 import { classifyStress, recommendFromOptions, RECOMMENDED_STRESS_PCT, STRESS_INDEX_CEILING } from '../utils/stressIndex';
@@ -147,6 +147,8 @@ function Emergency_Loan() {
   const pdfNotReady = !(eligibilityStatus === 'ready' || eligibilityStatus === 'error');
   const [amortizationSchedule, setAmortizationSchedule] = useState([]);
   const [breakdownDetails, setBreakdownDetails] = useState(null);
+  const [interestRatePercent, setInterestRatePercent] = useState(null);
+  const [interestRateStatus, setInterestRateStatus] = useState('idle');
   const [renewalError, setRenewalError] = useState('');
   const [sixMonthOverride, setSixMonthOverride] = useState(false);
 
@@ -161,10 +163,14 @@ function Emergency_Loan() {
       setFormData((prev) => ({ ...prev, monthly_amortization: '', total_interest: '' }));
       setAmortizationSchedule([]);
       setBreakdownDetails(null);
+      setInterestRatePercent(null);
+      setInterestRateStatus('idle');
       return;
     }
 
     let cancelled = false;
+    setInterestRatePercent(null);
+    setInterestRateStatus('loading');
 
     const applyBackendBreakdown = (result, rows) => {
       if (cancelled) return;
@@ -187,6 +193,13 @@ function Emergency_Loan() {
       });
 
       const data = result?.data || result;
+      const rate = Number(data?.interest_rate_percent);
+      if (Number.isFinite(rate) && rate > 0) {
+        setInterestRatePercent(rate);
+        setInterestRateStatus('ready');
+      } else {
+        setInterestRateStatus('error');
+      }
       const deductions = data?.deductions || {};
       setAmortizationSchedule(schedule);
       setBreakdownDetails({
@@ -219,12 +232,14 @@ function Emergency_Loan() {
           return;
         }
         throw new Error('Empty or mismatched breakdown from compute service.');
-      } catch (_err) {
+      } catch {
         if (cancelled) return;
         // Do not fall back to hardcoded rates — leaving a stale preview
         // would silently disagree with BOD-configured policy.
         setAmortizationSchedule([]);
         setBreakdownDetails(null);
+        setInterestRatePercent(null);
+        setInterestRateStatus('error');
         setFormData((prev) => ({ ...prev, monthly_amortization: '', total_interest: '' }));
       }
     })();
@@ -978,19 +993,20 @@ function Emergency_Loan() {
               />
               <div className="inline-flex items-center relative mr-2 align-middle">
                 <span className="absolute left-3 text-gray-400 text-xs font-medium">Php</span>
-                <select
+                <input
+                  type="number"
                   name="loan_amount_numeric"
                   value={formData.loan_amount_numeric}
                   onChange={handleChange}
+                  min="10000"
+                  max="20000"
+                  step="1"
+                  inputMode="numeric"
+                  placeholder="Enter amount"
+                  aria-label="Loan amount in pesos"
                   className="border border-gray-300 rounded-md pl-10 pr-3 py-1.5 focus:ring-2 focus:ring-primary outline-none bg-white text-sm transition-all w-full sm:w-40"
-                >
-                  <option value="">Select</option>
-                  {EMERGENCY_LOAN_AMOUNT_OPTIONS.map((amount) => (
-                    <option key={amount} value={amount}>
-                      {Number(amount).toLocaleString('en-PH', { style: 'currency', currency: 'PHP', minimumFractionDigits: 0, maximumFractionDigits: 0 })}
-                    </option>
-                  ))}
-                </select>
+                  required
+                />
               </div>
               for the purpose of
               <select 
@@ -1293,7 +1309,15 @@ function Emergency_Loan() {
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-gray-500">Interest Rate</span>
-                    <span className="font-semibold text-gray-900">2% per month</span>
+                    <span className="font-semibold text-gray-900">
+                      {interestRateStatus === 'ready'
+                        ? formatMonthlyInterestRate(interestRatePercent)
+                        : interestRateStatus === 'loading'
+                          ? 'Loading...'
+                          : interestRateStatus === 'error'
+                            ? 'Unavailable'
+                            : '—'}
+                    </span>
                   </div>
                 </div>
               </div>
