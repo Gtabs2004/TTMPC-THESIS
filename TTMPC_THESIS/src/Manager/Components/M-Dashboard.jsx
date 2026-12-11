@@ -696,6 +696,7 @@ const M_Dashboard = () => {
                         <td className="p-5">
                           <span className="status-badge bg-amber-50 text-amber-700 ring-amber-200">
                             {req.status}
+                            {req.status}
                           </span>
                         </td>
                         <td className="p-5">

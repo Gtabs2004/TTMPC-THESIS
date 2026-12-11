@@ -38,6 +38,7 @@ import {
   CheckCircle2,
   AlertCircle,
   XCircle,
+  LockKeyhole,
   X,
   Wallet,
   Phone,
@@ -54,17 +55,17 @@ const PROFILE_SECTIONS = [
     icon: User,
     description: 'Identity, birth, demographics',
     fields: [
-      { key: 'surname', label: 'Surname', required: true },
-      { key: 'first_name', label: 'First Name', required: true },
-      { key: 'middle_name', label: 'Middle Name' },
-      { key: 'maiden_name', label: 'Maiden Name' },
-      { key: 'date_of_birth', label: 'Date of Birth', type: 'date', required: true },
-      { key: 'place_of_birth', label: 'Place of Birth' },
-      { key: 'gender', label: 'Gender', type: 'select', options: ['Male', 'Female'] },
+      { key: 'surname', label: 'Surname', required: true, readOnly: true },
+      { key: 'first_name', label: 'First Name', required: true, readOnly: true },
+      { key: 'middle_name', label: 'Middle Name', readOnly: true },
+      { key: 'maiden_name', label: 'Maiden Name', readOnly: true },
+      { key: 'date_of_birth', label: 'Date of Birth', type: 'date', required: true, readOnly: true },
+      { key: 'place_of_birth', label: 'Place of Birth', readOnly: true },
+      { key: 'gender', label: 'Gender', type: 'select', options: ['Male', 'Female'], readOnly: true },
       { key: 'civil_status', label: 'Civil Status', type: 'select', options: ['Single', 'Married', 'Widowed', 'Separated'] },
-      { key: 'citizenship', label: 'Citizenship' },
+      { key: 'citizenship', label: 'Citizenship', readOnly: true },
       { key: 'religion', label: 'Religion' },
-      { key: 'blood_type', label: 'Blood Type', type: 'select', options: ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'] },
+      { key: 'blood_type', label: 'Blood Type', type: 'select', options: ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'], readOnly: true },
       { key: 'height', label: 'Height (cm)', type: 'number' },
     ],
   },
@@ -84,7 +85,7 @@ const PROFILE_SECTIONS = [
     icon: MapPin,
     description: 'Permanent residence',
     fields: [
-      { key: 'permanent_address', label: 'Permanent Address', type: 'textarea', fullWidth: true, required: true },
+      { key: 'permanent_address', label: 'Permanent Address', type: 'textarea', fullWidth: true, required: true, readOnly: true },
     ],
   },
   {
@@ -93,8 +94,8 @@ const PROFILE_SECTIONS = [
     icon: HeartHandshake,
     description: 'Parents and dependents',
     fields: [
-      { key: 'father_name', label: "Father's Name" },
-      { key: 'mother_name', label: "Mother's Maiden Name" },
+      { key: 'father_name', label: "Father's Name", readOnly: true },
+      { key: 'mother_name', label: "Mother's Maiden Name", readOnly: true },
       { key: 'number_of_dependents', label: 'Number of Dependents', type: 'number', required: true },
     ],
   },
@@ -159,7 +160,7 @@ const getVisibleSections = (civilStatus) => {
 const fieldKeysFromSections = (sections, { editableOnly = false } = {}) =>
   sections
     .filter((s) => (editableOnly ? !s.readOnly : true))
-    .flatMap((s) => s.fields.map((f) => f.key));
+    .flatMap((s) => s.fields.filter((f) => (editableOnly ? !f.readOnly : true)).map((f) => f.key));
 
 const normalizeFormValue = (raw) => {
   if (raw === null || raw === undefined) return '';
@@ -544,6 +545,7 @@ const Members_Profile = () => {
   }, []);
 
   const handleFieldChange = (key, value) => {
+    if (allFieldsByKey[key]?.readOnly) return;
     setFormData((prev) => ({ ...prev, [key]: value }));
     if (fieldErrors[key]) {
       setFieldErrors((prev) => {
@@ -558,7 +560,7 @@ const Members_Profile = () => {
 
   const handleFieldBlur = (key) => {
     const field = allFieldsByKey[key];
-    if (!field || field.sectionReadOnly) return;
+    if (!field || field.sectionReadOnly || field.readOnly) return;
     const err = validateField(field, formData[key]);
     setFieldErrors((prev) => {
       const next = { ...prev };
@@ -573,6 +575,7 @@ const Members_Profile = () => {
     visibleSections.forEach((section) => {
       if (section.readOnly) return;
       section.fields.forEach((field) => {
+        if (field.readOnly) return;
         // Only fields being changed are checked. A required field that is already
         // blank on file (older records) must not block saving an unrelated edit;
         // the server validates every submitted field again.
@@ -1191,6 +1194,19 @@ const Members_Profile = () => {
                           </div>
                         </div>
 
+                        {isEditing && section.fields.some((field) => field.readOnly) ? (
+                          <div
+                            id={`profile-locked-note-${section.id}`}
+                            role="note"
+                            className="mb-5 flex items-start gap-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-900/20 px-3 py-2.5 text-xs text-blue-800 dark:text-blue-200"
+                          >
+                            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                            <span>
+                              Protected fields are locked to keep cooperative records audit-ready. Contact the cooperative office to request a verified correction.
+                            </span>
+                          </div>
+                        ) : null}
+
                         {/* Form Fields: View Mode vs Edit Mode */}
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                           {section.fields.map((field) => {
@@ -1199,14 +1215,23 @@ const Members_Profile = () => {
                             const inputClass = `w-full rounded-lg border ${
                               error ? 'border-red-300 focus:ring-red-200' : 'border-gray-200 dark:border-mdark-border focus:ring-member-green/30 focus:border-member-green'
                             } bg-white dark:bg-mdark-elevated px-3 py-2.5 text-sm text-gray-900 dark:text-mdark-text outline-none focus:ring-2 transition disabled:bg-gray-50 dark:disabled:bg-gray-700 disabled:text-gray-500 dark:disabled:text-gray-500 disabled:cursor-not-allowed`;
-                            const disabled = section.readOnly || loadingProfile || Boolean(pendingByKey[field.key]);
+                            const disabled = section.readOnly || field.readOnly || loadingProfile || Boolean(pendingByKey[field.key]);
                             const isFull = field.fullWidth;
                             
                             return isEditing ? (
                               // EDIT MODE
                               <div key={field.key} className={isFull ? 'md:col-span-2' : ''}>
-                                <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-mdark-text-secondary mb-1.5">
+                                <label className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-mdark-text-secondary mb-1.5">
                                   {field.label}{field.required ? <span className="text-red-500 ml-0.5">*</span> : null}
+                                  {field.readOnly ? (
+                                    <span
+                                      title="Locked to keep records audit-ready; contact the cooperative office for a verified correction."
+                                      className="inline-flex items-center gap-1 normal-case tracking-normal text-gray-500 dark:text-mdark-text-secondary"
+                                    >
+                                      <LockKeyhole className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Locked</span>
+                                    </span>
+                                  ) : null}
                                 </label>
                                 {field.type === 'textarea' ? (
                                   <textarea
@@ -1214,6 +1239,7 @@ const Members_Profile = () => {
                                     onChange={(e) => handleFieldChange(field.key, e.target.value)}
                                     onBlur={() => handleFieldBlur(field.key)}
                                     disabled={disabled}
+                                    aria-describedby={field.readOnly ? `profile-locked-note-${section.id}` : undefined}
                                     rows={3}
                                     placeholder={field.placeholder || ''}
                                     className={inputClass}
@@ -1224,6 +1250,7 @@ const Members_Profile = () => {
                                     onChange={(e) => handleFieldChange(field.key, e.target.value)}
                                     onBlur={() => handleFieldBlur(field.key)}
                                     disabled={disabled}
+                                    aria-describedby={field.readOnly ? `profile-locked-note-${section.id}` : undefined}
                                     className={inputClass}
                                   >
                                     <option value="">Select…</option>
@@ -1238,6 +1265,7 @@ const Members_Profile = () => {
                                     onChange={(e) => handleFieldChange(field.key, e.target.value)}
                                     onBlur={() => handleFieldBlur(field.key)}
                                     disabled={disabled}
+                                    aria-describedby={field.readOnly ? `profile-locked-note-${section.id}` : undefined}
                                     placeholder={field.placeholder || ''}
                                     className={inputClass}
                                   />

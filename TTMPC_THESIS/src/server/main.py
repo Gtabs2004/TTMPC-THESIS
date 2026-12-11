@@ -7542,6 +7542,20 @@ PROFILE_CHANGE_PAYSLIP_MAX_AGE_MONTHS = 2
 PROFILE_CHANGE_SIGNED_URL_SECONDS = 300
 PROFILE_CHANGE_NOTE_MAX = 1000
 PROFILE_CHANGE_BLOCKED_MEMBER_STATUSES = {"terminated", "closed"}
+PROFILE_CHANGE_LOCKED_FIELDS = {
+    "surname",
+    "first_name",
+    "middle_name",
+    "maiden_name",
+    "date_of_birth",
+    "place_of_birth",
+    "gender",
+    "citizenship",
+    "blood_type",
+    "permanent_address",
+    "father_name",
+    "mother_name",
+}
 
 _PROFILE_CHANGE_GENDERS = ("Male", "Female")
 _PROFILE_CHANGE_CIVIL = ("Single", "Married", "Widowed", "Separated")
@@ -7926,6 +7940,14 @@ def create_profile_change_requests(
     membership_id = str(account.get("membership_id") or "").strip()
     if not membership_id:
         raise HTTPException(status_code=403, detail="No membership number is linked to this account.")
+
+    for item in body.changes:
+        if item.field_key in PROFILE_CHANGE_LOCKED_FIELDS:
+            label = PROFILE_CHANGE_FIELDS[item.field_key]["label"]
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label} is protected and can only be corrected by cooperative office staff after verification.",
+            )
 
     member_row = resolve_member_by_ref(member_id) or {}
     _pc_member_status_gate(member_row)
