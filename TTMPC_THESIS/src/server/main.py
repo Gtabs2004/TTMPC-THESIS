@@ -7597,6 +7597,7 @@ PROFILE_CHANGE_FIELDS: dict[str, dict[str, Any]] = {
     "tin_number": {"label": "TIN Number", "kind": "text"},
     "gsis_number": {"label": "GSIS Number", "kind": "text"},
 }
+SECRETARY_PROFILE_EDITABLE_FIELDS = frozenset(PROFILE_CHANGE_FIELDS) - {PROFILE_CHANGE_NET_PAY_FIELD}
 
 # Columns a member may see on their own requests (no reviewer/requester ids,
 # no storage path).
@@ -11273,13 +11274,97 @@ async def get_member_lifecycle(member_id: str, request: Request):
 # ============================================================================
 # SECTION: Secretary — Membership Records & Personal Data Sheets
 # Endpoints for listing/updating membership records and PDS entries used by the
-# secretary/BOD portal.
+# Secretary portal.
 # ============================================================================
 
+class SecretaryProfileUpdateRequest(BaseModel):
+    changes: dict[str, Any]
+
+
+def _require_secretary_membership_editor(current_user: dict) -> dict:
+    account = _account_by_auth_user(current_user["id"])
+    if (
+        not account
+        or _norm_role(account.get("role")) != "secretary"
+        or account.get("is_active") is False
+    ):
+        raise HTTPException(status_code=403, detail="Only an active Secretary can edit membership profiles.")
+    return account
+
+
+def _normalize_secretary_profile_changes(changes: dict[str, Any]) -> dict[str, str | None]:
+    if not changes:
+        raise HTTPException(status_code=400, detail="Provide at least one profile field to update.")
+
+    normalized: dict[str, str | None] = {}
+    for key, value in changes.items():
+        if key not in SECRETARY_PROFILE_EDITABLE_FIELDS:
+            if key == PROFILE_CHANGE_NET_PAY_FIELD:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Net take-home pay changes must use the payslip and Bookkeeper approval process.",
+                )
+            raise HTTPException(status_code=400, detail=f"{key} is not editable from Secretary Membership Records.")
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (str, int, float))):
+            raise HTTPException(status_code=400, detail=f"{PROFILE_CHANGE_FIELDS[key]['label']} must be a text or numeric value.")
+        normalized[key] = _pc_normalize(key, value)
+    return normalized
+
+
+def _resolve_secretary_membership_record(member_ref: str) -> tuple[dict | None, dict | None]:
+    member_row = resolve_member_by_ref(member_ref)
+    pds_row = resolve_personal_data_sheet_by_ref(member_ref)
+    membership_id = str((member_row or {}).get("membership_id") or "").strip()
+    if not pds_row and membership_id and membership_id != member_ref:
+        pds_row = resolve_personal_data_sheet_by_ref(membership_id)
+    return member_row, pds_row
+
+
+def _secretary_profile_values(
+    pds_row: dict | None,
+    application_row: dict | None,
+    member_row: dict | None,
+) -> dict[str, Any]:
+    sources = (pds_row or {}, application_row or {}, member_row or {})
+    aliases = {
+        "middle_name": ("middle_name", "middle_initial"),
+        "surname": ("surname", "last_name"),
+    }
+    profile = {}
+    for key in SECRETARY_PROFILE_EDITABLE_FIELDS:
+        candidates = aliases.get(key, (key,))
+        value = ""
+        for source in sources:
+            for candidate in candidates:
+                candidate_value = source.get(candidate)
+                if candidate_value is not None and str(candidate_value).strip():
+                    value = candidate_value
+                    break
+            if value != "":
+                break
+        profile[key] = value
+    return profile
+
+
+def _secretary_latest_application(membership_number: str) -> dict | None:
+    if not membership_number:
+        return None
+    rows = (
+        supabase.table("member_applications")
+        .select("*")
+        .eq("membership_id", membership_number)
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    ).data or []
+    return rows[0] if rows else None
+
+
 @app.get("/api/secretary/membership-records")
-async def get_secretary_membership_records():
+async def get_secretary_membership_records(current_user: dict = _Depends(_get_current_user)):
     if not supabase:
         raise HTTPException(status_code=500, detail="Supabase client is not initialized.")
+    _require_secretary_membership_editor(current_user)
 
     try:
         # Narrow selects and bound the result count. Selecting * from member +
@@ -11350,7 +11435,7 @@ async def get_secretary_membership_records():
                     "shares": decimal_to_float(shares_value),
                     "paid_up_capital": decimal_to_float(paid_up_value),
                     "member_status": str(row.get("member_status") or "active").strip().lower(),
-                    "editable": False,
+                    "editable": True,
                     "edit_scope": "member",
                 }
             )
@@ -15814,13 +15899,16 @@ async def get_cashier_validated_withdrawal_transactions():
 
 
 @app.get("/api/secretary/membership-records/{member_ref}")
-async def get_secretary_membership_record_details(member_ref: str):
+async def get_secretary_membership_record_details(
+    member_ref: str,
+    current_user: dict = _Depends(_get_current_user),
+):
     if not supabase:
         raise HTTPException(status_code=500, detail="Supabase client is not initialized.")
+    _require_secretary_membership_editor(current_user)
 
     try:
-        member_row = resolve_member_by_ref(member_ref)
-        pds_row = resolve_personal_data_sheet_by_ref(member_ref)
+        member_row, pds_row = _resolve_secretary_membership_record(member_ref)
 
         if not member_row and not pds_row:
             raise HTTPException(status_code=403, detail="Applicant-only records cannot be edited. Record must exist in member or personal_data_sheet.")
@@ -15834,15 +15922,7 @@ async def get_secretary_membership_record_details(member_ref: str):
 
         latest_application = None
         if membership_number:
-            application_response = (
-                supabase.table("member_applications")
-                .select("*")
-                .eq("membership_id", membership_number)
-                .order("created_at", desc=True)
-                .limit(1)
-                .execute()
-            )
-            latest_application = (application_response.data or [None])[0]
+            latest_application = _secretary_latest_application(str(membership_number))
 
         latest_cbu = None
         if member_uuid:
@@ -15917,6 +15997,7 @@ async def get_secretary_membership_record_details(member_ref: str):
         details = {
             "member_uuid": member_uuid,
             "name": full_name or "Membership Record",
+            "profile": _secretary_profile_values(pds_row, latest_application, member_row),
             "membership_number": membership_number,
             "date_of_membership": date_of_membership_value,
             "bod_resolution_number": bod_resolution_value,
@@ -15930,9 +16011,9 @@ async def get_secretary_membership_record_details(member_ref: str):
             "termination_notes": "",
             "termination_cbu_total": (member_row or {}).get("termination_cbu_total"),
             "application_id": (latest_application or {}).get("id"),
-            # Membership records are view-only for the Secretary; termination
-            # is done by the BOD account admin in Account Management.
-            "editable": False,
+            # Profile data is Secretary-editable; capital and termination data
+            # remain controlled by their existing workflows.
+            "editable": str((member_row or {}).get("member_status") or "active").lower() not in {"terminated", "closed"},
             "edit_scope": "member" if member_row else "personal_data_sheet",
         }
 
@@ -15987,6 +16068,124 @@ async def get_secretary_membership_record_details(member_ref: str):
         raise err
     except Exception as err:
         raise HTTPException(status_code=500, detail=f"Failed to load membership record details: {err}")
+
+
+@app.patch("/api/secretary/membership-records/{member_ref}/profile")
+async def update_secretary_membership_record_profile(
+    member_ref: str,
+    payload: SecretaryProfileUpdateRequest,
+    current_user: dict = _Depends(_get_current_user),
+):
+    if not supabase:
+        raise HTTPException(status_code=500, detail="Supabase client is not initialized.")
+    _require_secretary_membership_editor(current_user)
+
+    normalized = _normalize_secretary_profile_changes(payload.changes)
+    try:
+        member_row, pds_row = _resolve_secretary_membership_record(member_ref)
+        if not member_row and not pds_row:
+            raise HTTPException(status_code=404, detail="Membership record not found.")
+        if member_row:
+            _pc_member_status_gate(member_row)
+
+        membership_number = str(
+            (member_row or {}).get("membership_id")
+            or (pds_row or {}).get("membership_number_id")
+            or ""
+        ).strip()
+        if not membership_number:
+            raise HTTPException(status_code=400, detail="This record has no membership number.")
+
+        latest_application = _secretary_latest_application(membership_number)
+        pds_before = pds_row or {}
+        member_uuid = str((member_row or {}).get("id") or "").strip()
+        profile_before = _secretary_profile_values(pds_before, latest_application, member_row)
+        before_values: dict[str, Any] = {}
+        changed: dict[str, str | None] = {}
+        for key, value in normalized.items():
+            old_value = _pc_current_text(key, profile_before.get(key))
+            before_values[key] = old_value
+            if value != old_value:
+                changed[key] = value
+
+        if "civil_status" in changed and str(changed["civil_status"] or "").lower() == "single":
+            for key in ("spouse_name", "spouse_occupation", "spouse_date_of_birth"):
+                if pds_before.get(key) not in (None, ""):
+                    changed[key] = None
+
+        if not changed:
+            raise HTTPException(status_code=400, detail="No profile changes to save.")
+        pds_patch = {key: _pc_db_value(key, value) for key, value in changed.items()}
+        member_patch: dict[str, Any] = {}
+        for key, column in (
+            ("first_name", "first_name"),
+            ("middle_name", "middle_initial"),
+            ("surname", "last_name"),
+        ):
+            if key in changed and member_row:
+                value = changed[key]
+                member_patch[column] = (value or "")[:1] if key == "middle_name" else value
+
+        member_updated = False
+        try:
+            if member_patch:
+                supabase.table("member").update(member_patch).eq("id", member_uuid).execute()
+                member_updated = True
+            if pds_patch and pds_row:
+                supabase.table("personal_data_sheet").update(pds_patch).eq(
+                    "membership_number_id", membership_number
+                ).execute()
+            elif pds_patch:
+                supabase.table("personal_data_sheet").insert([{
+                    "personal_data_sheet_id": f"pds_{membership_number}_{uuid4().hex}",
+                    "membership_number_id": membership_number,
+                    **pds_patch,
+                }]).execute()
+        except Exception as write_error:
+            if member_updated:
+                rollback = {
+                    column: member_row.get(column)
+                    for column in member_patch
+                }
+                try:
+                    supabase.table("member").update(rollback).eq("id", member_uuid).execute()
+                except Exception as rollback_error:
+                    logger.error("Secretary profile update rollback failed for %s: %s", membership_number, rollback_error)
+            raise HTTPException(status_code=500, detail=f"Could not save the profile changes: {write_error}")
+
+        profile = dict(profile_before)
+        profile.update({key: _pc_db_value(key, value) for key, value in changed.items()})
+
+        full_name = " ".join(
+            str(profile.get(key) or "").strip()
+            for key in ("first_name", "middle_name", "surname")
+            if str(profile.get(key) or "").strip()
+        )
+        audit_row = {
+            "member_id": member_uuid,
+            "membership_id": membership_number,
+            "member_name": full_name,
+        }
+        _pc_audit(
+            "secretary_edit",
+            audit_row,
+            current_user,
+            before={key: before_values.get(key) for key in changed},
+            after={key: profile.get(key) for key in changed},
+            extra={"kind": "secretary_profile_update"},
+        )
+
+        return {
+            "success": True,
+            "data": {
+                "name": full_name or "Membership Record",
+                "profile": profile,
+            },
+        }
+    except HTTPException:
+        raise
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=f"Failed to update membership profile: {err}")
 
 
 # ============================================================================

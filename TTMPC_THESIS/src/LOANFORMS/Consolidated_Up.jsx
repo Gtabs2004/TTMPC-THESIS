@@ -508,8 +508,7 @@ function Consolidated_Up() {
 
   const dropdownLoanCapacity = (() => {
     const shareCapital = Number(formData.share_capital || 0);
-    if (!shareCapital) return Infinity; 
-    if (!migsLabel) return Infinity;
+    if (!shareCapital || !migsLabel || (isRenewal && !existingLoan)) return 0;
     const multiplier = Number(migsLabel.loan_multiplier) || 3;
     if (isRenewal) {
       const balance = Number(simulatedRemainingBalance || 0);

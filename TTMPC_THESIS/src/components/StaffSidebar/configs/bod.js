@@ -7,6 +7,7 @@ import {
   FileText,
   UserRoundCheck,
   UserCog,
+  UserX,
   ReceiptText,
   Brain,
 } from "lucide-react";
@@ -22,6 +23,7 @@ export const bodNav = [
   { name: "Credit Risk",       icon: Brain,           path: "/bod-credit-risk" },
   { name: "Loan Ledger",       icon: CreditCard,      path: "/bod-manage-loans" },
   { name: "Account Management", icon: UserCog,        path: "/bod-account-management" },
+  { name: "Termination",       icon: UserX,           path: "/bod-termination" },
   { name: "Interest Policies", icon: FileText,        path: "/bod-loan-policies" },
   { name: "Audit Log",         icon: History,         path: "/bod-audit-log" },
   { name: "Receipts", icon: ReceiptText, path: "/bod-receipts" },

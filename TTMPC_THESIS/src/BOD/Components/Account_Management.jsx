@@ -509,7 +509,7 @@ const STATUS_BADGE = {
 
 /* --------------------------------------------------------------------- page */
 
-const Account_Management = () => {
+const Account_Management = ({ terminationOnly = false }) => {
   const { addNotification } = useNotification();
   const confirm = useConfirm();
   const isAdmin = useAccountAdmin();
@@ -523,19 +523,20 @@ const Account_Management = () => {
   const load = useCallback(async ({ silent = false } = {}) => {
     if (!silent) setLoading(true);
     try {
-      const [staffBody, termBody] = await Promise.all([
-        api("/api/admin/accounts/staff"),
-        api("/api/admin/accounts/terminated"),
-      ]);
-      setStaff(staffBody.data || []);
-      setTerminated(termBody.data || []);
+      if (terminationOnly) {
+        const termBody = await api("/api/admin/accounts/terminated");
+        setTerminated(termBody.data || []);
+      } else {
+        const staffBody = await api("/api/admin/accounts/staff");
+        setStaff(staffBody.data || []);
+      }
     } catch (err) {
       if (silent) return;
       addNotification(err.message || "Failed to load accounts.", "error");
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [addNotification]);
+  }, [addNotification, terminationOnly]);
   useRealtimeRefetch([...RT.MEMBERS, ...RT.CBU, ...RT.LOANS], () => load({ silent: true }));
 
   useEffect(() => {
@@ -601,7 +602,7 @@ const Account_Management = () => {
         <StaffTopbar portal="BOD" notifications={<NotificationBell />} />
 
         <main className="animate-page-in flex-1 overflow-y-auto p-8">
-          <h1 className="text-2xl font-bold text-gray-900 mb-6">Account Management</h1>
+          <h1 className="mb-6 text-2xl font-bold text-gray-900">{terminationOnly ? "Member Termination" : "Account Management"}</h1>
 
           {isAdmin === null ? (
             <p className="mt-6 text-sm text-gray-400">Loading…</p>
@@ -609,17 +610,104 @@ const Account_Management = () => {
             <div className="mt-6 flex items-start gap-3 rounded-xl border border-gray-200 bg-white p-6">
               <Lock className="h-5 w-5 shrink-0 text-gray-400" />
               <div>
-                <p className="font-bold text-gray-800">Account Management is restricted</p>
+                <p className="font-bold text-gray-800">{terminationOnly ? "Member Termination is restricted" : "Account Management is restricted"}</p>
                 <p className="mt-1 text-sm text-gray-600">Only the BOD member designated as account administrator can manage staff roles and terminations.</p>
               </div>
             </div>
           ) : (
             <>
-              <StatCardRow cols={4}>
+              {terminationOnly ? (
+                <div className="overflow-hidden rounded-xl border border-gray-100 bg-white shadow-sm">
+                  <TableToolbar title="Leaving & Terminated Members" subtitle={`${terminated.length} members · CBU is paid out by the Cashier`}>
+                    <button
+                      type="button"
+                      onClick={() => setShowTerminate(true)}
+                      className="flex h-8 items-center gap-1.5 rounded-lg bg-red-600 px-3 text-[11px] font-bold text-white hover:bg-red-700"
+                    >
+                      <UserX className="h-3.5 w-3.5" /> Terminate Member
+                    </button>
+                  </TableToolbar>
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-left text-sm">
+                      <thead>
+                        <tr className="bg-primary-deep text-[10px] font-extrabold uppercase tracking-wider text-white">
+                          <th className="p-5 font-bold">Member</th>
+                          <th className="p-5 font-bold">Status</th>
+                          <th className="p-5 font-bold">Resolution No.</th>
+                          <th className="p-5 font-bold">Reason</th>
+                          <th className="p-5 text-right font-bold">CBU</th>
+                          <th className="p-5 text-right font-bold">To Loans</th>
+                          <th className="p-5 text-right font-bold">Paid Out</th>
+                          <th className="p-5 text-right font-bold">Still Owed</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {loading ? (
+                          <TableStateRow colSpan={8} variant="loading" label="Loading…" />
+                        ) : terminated.length === 0 ? (
+                          <TableStateRow colSpan={8} variant="empty" icon={UserX} label="No terminated members." />
+                        ) : (
+                          terminated.map((row) => (
+                            <tr key={row.membership_id} className="border-b border-gray-100 transition-colors hover:bg-gray-50/50">
+                              <td className="p-5">
+                                <p className="font-semibold text-gray-800">{row.name}</p>
+                                <p className="text-xs text-gray-500">{row.membership_id}</p>
+                              </td>
+                              <td className="p-5">
+                                <span className={`whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-bold ${STATUS_BADGE[row.status] || STATUS_BADGE.terminated}`}>
+                                  {row.payout_status}
+                                </span>
+                                {row.status === "closed" && row.login_removed === true ? (
+                                  <p className="mt-1.5 text-[11px] text-gray-500">Login removed · email freed</p>
+                                ) : null}
+                                {row.status === "closed" && row.login_removed === false ? (
+                                  <div className="mt-1.5">
+                                    <p className="text-[11px] text-amber-700" title={row.login_removal_error || undefined}>Login removal pending</p>
+                                    <button
+                                      type="button"
+                                      onClick={() => retryLoginRemoval(row)}
+                                      disabled={retrying === row.membership_id}
+                                      className="mt-0.5 text-[11px] font-bold text-green-700 hover:underline disabled:opacity-50"
+                                    >
+                                      {retrying === row.membership_id ? "Retrying…" : "Retry"}
+                                    </button>
+                                  </div>
+                                ) : null}
+                              </td>
+                              <td className="p-5 text-gray-700">
+                                {row.resolution_no || "—"}
+                                {row.termination_date ? <p className="text-[11px] text-gray-500">{formatDate(row.termination_date)}</p> : null}
+                              </td>
+                              <td className="max-w-[14rem] p-5 text-gray-600">{row.reason || "—"}</td>
+                              <td className="p-5 text-right text-gray-800">{peso(row.cbu_total)}</td>
+                              <td className="p-5 text-right text-gray-700">{peso(row.applied_to_loans)}</td>
+                              <td className="p-5 text-right text-gray-700">{peso(row.paid_so_far)}</td>
+                              <td className="p-5 text-right font-semibold">
+                                {row.status === "exiting" ? (
+                                  <span className="text-red-700" title="Loan balance they must pay before they can leave">
+                                    {peso(row.loans_left)}
+                                    <span className="block text-[10px] font-normal">loans left</span>
+                                  </span>
+                                ) : (
+                                  <span className={row.remaining > 0 ? "text-amber-700" : "text-gray-600"}>
+                                    {peso(row.remaining)}
+                                    <span className="block text-[10px] font-normal">CBU to pay out</span>
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ) : (
+                <>
+              <StatCardRow cols={3}>
                 <StatCard label="Staff accounts" value={staff.length} icon={Users} iconColor="text-green-600" loading={loading} />
                 <StatCard label="BOD members" value={roleCounts.bod || 0} icon={ShieldCheck} iconColor="text-blue-600" loading={loading} />
                 <StatCard label="Account administrators" value={staff.filter((s) => s.can_manage_accounts).length} icon={KeyRound} iconColor="text-amber-600" loading={loading} />
-                <StatCard label="Terminated members" value={terminated.length} icon={UserX} iconColor="text-red-600" loading={loading} />
               </StatCardRow>
 
               {/* Staff accounts */}
@@ -709,92 +797,8 @@ const Account_Management = () => {
                 </div>
               </div>
 
-              {/* Terminated members */}
-              <div className="mt-6 overflow-hidden rounded-xl border border-gray-100 bg-white shadow-sm">
-                <TableToolbar title="Leaving & Terminated Members" subtitle={`${terminated.length} members · CBU is paid out by the Cashier`}>
-                  <button
-                    type="button"
-                    onClick={() => setShowTerminate(true)}
-                    className="flex h-8 items-center gap-1.5 rounded-lg bg-red-600 px-3 text-[11px] font-bold text-white hover:bg-red-700"
-                  >
-                    <UserX className="h-3.5 w-3.5" /> Terminate Member
-                  </button>
-                </TableToolbar>
-                <div className="overflow-x-auto">
-                  <table className="w-full border-collapse text-left text-sm">
-                    <thead>
-                      <tr className="bg-primary-deep text-[10px] font-extrabold uppercase tracking-wider text-white">
-                        <th className="p-5 font-bold">Member</th>
-                        <th className="p-5 font-bold">Status</th>
-                        <th className="p-5 font-bold">Resolution No.</th>
-                        <th className="p-5 font-bold">Reason</th>
-                        <th className="p-5 font-bold text-right">CBU</th>
-                        <th className="p-5 font-bold text-right">To Loans</th>
-                        <th className="p-5 font-bold text-right">Paid Out</th>
-                        <th className="p-5 font-bold text-right">Still Owed</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {loading ? (
-                        <TableStateRow colSpan={8} variant="loading" label="Loading…" />
-                      ) : terminated.length === 0 ? (
-                        <TableStateRow colSpan={8} variant="empty" icon={UserX} label="No terminated members." />
-                      ) : (
-                        terminated.map((row) => (
-                          <tr key={row.membership_id} className="border-b border-gray-100 transition-colors hover:bg-gray-50/50">
-                            <td className="p-5">
-                              <p className="font-semibold text-gray-800">{row.name}</p>
-                              <p className="text-xs text-gray-500">{row.membership_id}</p>
-                            </td>
-                            <td className="p-5">
-                              <span className={`whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-bold ${STATUS_BADGE[row.status] || STATUS_BADGE.terminated}`}>
-                                {row.payout_status}
-                              </span>
-                              {row.status === "closed" && row.login_removed === true ? (
-                                <p className="mt-1.5 text-[11px] text-gray-500">Login removed · email freed</p>
-                              ) : null}
-                              {row.status === "closed" && row.login_removed === false ? (
-                                <div className="mt-1.5">
-                                  <p className="text-[11px] text-amber-700" title={row.login_removal_error || undefined}>Login removal pending</p>
-                                  <button
-                                    type="button"
-                                    onClick={() => retryLoginRemoval(row)}
-                                    disabled={retrying === row.membership_id}
-                                    className="mt-0.5 text-[11px] font-bold text-green-700 hover:underline disabled:opacity-50"
-                                  >
-                                    {retrying === row.membership_id ? "Retrying…" : "Retry"}
-                                  </button>
-                                </div>
-                              ) : null}
-                            </td>
-                            <td className="p-5 text-gray-700">
-                              {row.resolution_no || "—"}
-                              {row.termination_date ? <p className="text-[11px] text-gray-500">{formatDate(row.termination_date)}</p> : null}
-                            </td>
-                            <td className="max-w-[14rem] p-5 text-gray-600">{row.reason || "—"}</td>
-                            <td className="p-5 text-right text-gray-800">{peso(row.cbu_total)}</td>
-                            <td className="p-5 text-right text-gray-700">{peso(row.applied_to_loans)}</td>
-                            <td className="p-5 text-right text-gray-700">{peso(row.paid_so_far)}</td>
-                            <td className="p-5 text-right font-semibold">
-                              {row.status === "exiting" ? (
-                                <span className="text-red-700" title="Loan balance they must pay before they can leave">
-                                  {peso(row.loans_left)}
-                                  <span className="block text-[10px] font-normal">loans left</span>
-                                </span>
-                              ) : (
-                                <span className={row.remaining > 0 ? "text-amber-700" : "text-gray-600"}>
-                                  {peso(row.remaining)}
-                                  <span className="block text-[10px] font-normal">CBU to pay out</span>
-                                </span>
-                              )}
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+                </>
+              )}
             </>
           )}
         </main>

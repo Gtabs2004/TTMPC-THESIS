@@ -32,6 +32,7 @@ import NotificationBell from "../components/NotificationBell";
 import { TableToolbar } from "../components/TableToolbar";
 import TableActionButton from "../components/TableActionButton";
 import TableStateRow from "../components/TableStateRow";
+import { authHeaders } from "../utils/authHeaders";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
 
@@ -83,7 +84,7 @@ const Secretary_Records = () => {
         const payload = await cachedFetch("secretary_membership_records", async () => {
           const response = await fetch(`${API_BASE_URL}/api/secretary/membership-records`, {
             method: "GET",
-            headers: { Accept: "application/json" },
+            headers: { ...(await authHeaders()), Accept: "application/json" },
           });
           const pl = await response.json().catch(() => ({}));
           if (!response.ok || !pl?.success) {

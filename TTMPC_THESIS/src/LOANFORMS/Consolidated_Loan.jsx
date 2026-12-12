@@ -583,17 +583,24 @@ function Consolidated_Loan() {
 
   const loanAmountCapacity = (() => {
     const shareCapital = Number(formData.share_capital || 0);
-    if (!shareCapital) return Infinity; // no restriction until share capital is known
-    // Use the live MIGS multiplier when the label is loaded; otherwise hold off
-    // (Infinity) so the amount field isn't artificially capped before classification arrives.
-    if (!migsLabel) return Infinity;
+    if (!shareCapital || !migsLabel || (isRenewal && !existingLoan)) return 0;
     const multiplier = Number(migsLabel.loan_multiplier) || 3;
     if (isRenewal) {
       const balance = Number(simulatedRemainingBalance || 0);
-      return ((shareCapital * multiplier) + balance + RENEWAL_DEDUCTIONS) / 2;
+      return Math.floor(((shareCapital * multiplier) + balance + RENEWAL_DEDUCTIONS) / 2);
     }
-    return shareCapital * multiplier;
+    return Math.floor(shareCapital * multiplier);
   })();
+  const loanAmountCapacityReady = Number(formData.share_capital) > 0
+    && Boolean(migsLabel)
+    && (!isRenewal || Boolean(existingLoan));
+
+  useEffect(() => {
+    const principal = Number(formData.loan_amount_numeric || 0);
+    if (loanAmountCapacityReady && principal > loanAmountCapacity) {
+      setFormData((prev) => ({ ...prev, loan_amount_numeric: '' }));
+    }
+  }, [formData.loan_amount_numeric, loanAmountCapacity, loanAmountCapacityReady]);
 
   // For a renewal, recommendLoan()'s amount is only net-pay/capacity aware --
   // it doesn't know the member has an existing balance to pay off. Without a
@@ -648,6 +655,13 @@ function Consolidated_Loan() {
     const { name, value } = e.target;
     const normalizedValue = name === 'tin_no' ? formatTinNumber(value) : value;
     setFormData((prev) => {
+      if (name === 'loan_amount_numeric' && value !== '' && loanAmountCapacityReady) {
+        const amount = Number(value);
+        if (Number.isFinite(amount) && amount > loanAmountCapacity) {
+          return { ...prev, loan_amount_numeric: String(loanAmountCapacity) };
+        }
+      }
+
       if (name === 'civil_status' && String(value || '').trim().toLowerCase() !== 'married') {
         return {
           ...prev,
@@ -1161,6 +1175,14 @@ function Consolidated_Loan() {
       addNotification('Please wait — the form is still generating a PDF.', 'warning');
       return;
     }
+    if (!loanAmountCapacityReady) {
+      addNotification('Unable to verify your share-capital loan limit. Please wait for your loan details to load and try again.', 'error');
+      return;
+    }
+    if (actualPrincipal > loanAmountCapacity) {
+      addNotification('Loan amount exceeds your share-capital limit. Please lower the amount.', 'error');
+      return;
+    }
     if (exceedsCeiling) {
       addNotification('Loan amount exceeds your ceiling. Please lower the amount.', 'error');
       return;
@@ -1450,10 +1472,12 @@ function Consolidated_Loan() {
                   onChange={handleChange}
                   min="10000"
                   max={Math.min(loanAmountCapacity, Number(CONSOLIDATED_LOAN_AMOUNT_OPTIONS[CONSOLIDATED_LOAN_AMOUNT_OPTIONS.length - 1]))}
+                  disabled={!loanAmountCapacityReady}
                   step="1"
                   inputMode="numeric"
                   placeholder="Enter amount"
                   aria-label="Loan amount in pesos"
+                  title={loanAmountCapacityReady ? `Maximum amount: ${formatCurrency(loanAmountCapacity)}.` : 'Waiting for your share-capital loan limit to load.'}
                   className="border border-gray-300 rounded-md pl-10 pr-3 py-1.5 focus:ring-2 focus:ring-primary outline-none bg-white text-sm transition-all w-full sm:w-48"
                   required
                 />

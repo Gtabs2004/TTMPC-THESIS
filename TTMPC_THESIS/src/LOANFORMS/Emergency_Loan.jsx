@@ -456,19 +456,30 @@ function Emergency_Loan() {
     return () => { cancelled = true; };
   }, []);
 
+  const loanAmountCapacityReady = Number(formData.share_capital) > 0
+    && Boolean(migsLabel)
+    && (!isRenewal || Boolean(existingLoan));
   const recommendationCapacity = (() => {
     const shareCapital = Number(formData.share_capital || 0);
-    if (!shareCapital || !migsLabel) return Infinity;
+    if (!shareCapital || !migsLabel || (isRenewal && !existingLoan)) return 0;
     const multiplier = Number(migsLabel.loan_multiplier) || 3;
     return isRenewal
       ? ((shareCapital * multiplier) + Number(simulatedRemainingBalance || 0)) / 2
       : shareCapital * multiplier;
   })();
+  const loanAmountCapacity = Math.floor(Math.min(20000, Math.max(recommendationCapacity, 0)));
+
+  useEffect(() => {
+    const principal = Number(formData.loan_amount_numeric || 0);
+    if (loanAmountCapacityReady && principal > loanAmountCapacity) {
+      setFormData((prev) => ({ ...prev, loan_amount_numeric: '' }));
+    }
+  }, [formData.loan_amount_numeric, loanAmountCapacity, loanAmountCapacityReady]);
 
   const loanRecommendation = recommendFromOptions({
     candidates: optionQuotes,
     netPay: Number(formData.latest_net_pay || 0),
-    capacity: recommendationCapacity,
+    capacity: loanAmountCapacity,
   });
 
   const applyRecommendation = () => {
@@ -510,6 +521,13 @@ function Emergency_Loan() {
     const { name, value } = e.target;
     const normalizedValue = name === 'tin_no' ? formatTinNumber(value) : value;
     setFormData((prev) => {
+      if (name === 'loan_amount_numeric' && value !== '' && loanAmountCapacityReady) {
+        const amount = Number(value);
+        if (Number.isFinite(amount) && amount > loanAmountCapacity) {
+          return { ...prev, loan_amount_numeric: String(loanAmountCapacity) };
+        }
+      }
+
       if (name === 'civil_status' && String(value || '').trim().toLowerCase() !== 'married') {
         return {
           ...prev,
@@ -747,6 +765,14 @@ function Emergency_Loan() {
     const principal = Number(formData.loan_amount_numeric || 0);
     if (principal > 20000) {
       addNotification('Emergency loan maximum amount is 20,000.', 'error');
+      return;
+    }
+    if (!loanAmountCapacityReady) {
+      addNotification('Unable to verify your share-capital loan limit. Please wait for your loan details to load and try again.', 'error');
+      return;
+    }
+    if (principal > loanAmountCapacity) {
+      addNotification('Loan amount exceeds your share-capital limit. Please lower the amount.', 'error');
       return;
     }
 
@@ -999,11 +1025,13 @@ function Emergency_Loan() {
                   value={formData.loan_amount_numeric}
                   onChange={handleChange}
                   min="10000"
-                  max="20000"
+                  max={loanAmountCapacity}
+                  disabled={!loanAmountCapacityReady}
                   step="1"
                   inputMode="numeric"
                   placeholder="Enter amount"
                   aria-label="Loan amount in pesos"
+                  title={loanAmountCapacityReady ? `Maximum amount: ${formatCurrency(loanAmountCapacity)}.` : 'Waiting for your share-capital loan limit to load.'}
                   className="border border-gray-300 rounded-md pl-10 pr-3 py-1.5 focus:ring-2 focus:ring-primary outline-none bg-white text-sm transition-all w-full sm:w-40"
                   required
                 />

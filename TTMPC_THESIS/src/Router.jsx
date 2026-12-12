@@ -239,6 +239,7 @@ export const router = createBrowserRouter([
     {path: "/bod-manage-loans", element: bodGuarded(<BOD_Manage_Loans/>)},
     {path: "/bod-loan-policies", element: bodGuarded(<BOD_Loan_Policies/>)},
     {path: "/bod-account-management", element: bodGuarded(<Account_Management/>)},
+    {path: "/bod-termination", element: bodGuarded(<Account_Management terminationOnly/>)},
     {path: "/secretary-record-details/:id", element: secretaryGuarded(<Record_Details backPath="/Secretary_Records"/>)},
     {path: "/treasurer-approval", element: treasurerGuarded(<Treasurer_Approval/>)},
     {path:"/treasurer-approval/:id", element: treasurerGuarded(<Treasurer_ApprovalDetails/>)},
